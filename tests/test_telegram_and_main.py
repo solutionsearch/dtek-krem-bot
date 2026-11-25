@@ -1,12 +1,14 @@
 import datetime as dt
+import io
 import json
+import urllib.error
 from pathlib import Path
 
 import pytest
 
-from dtek_bot.main import run_once
-from dtek_bot.schedule import KYIV_TZ
-from dtek_bot.telegram_client import parse_chat_ids
+from dtek_bot.main import main, run_once
+from dtek_bot.schedule import KYIV_TZ, parse_snapshot
+from dtek_bot.telegram_client import build_caption, parse_chat_ids, send_photo
 
 
 def _sample_payload():
@@ -102,3 +104,81 @@ def test_send_failure_does_not_update_state(tmp_path: Path):
             sender=boom,
         )
     assert not state_file.exists()
+
+
+def test_send_photo_redacts_token_and_chat_id_on_error(tmp_path: Path):
+    img_path = tmp_path / "card.png"
+    img_path.write_bytes(b"png-bytes")
+
+    def http_fail(req, timeout=25):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            403,
+            "Forbidden",
+            {},
+            io.BytesIO(b'{"ok":false,"description":"Forbidden: bot was blocked"}'),
+        )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        send_photo(
+            token="secret-bot-token-123",
+            chat_id="-100999888777",
+            image_path=img_path,
+            caption="test",
+            opener=http_fail,
+        )
+    msg = str(exc_info.value)
+    assert "secret-bot-token-123" not in msg
+    assert "-100999888777" not in msg
+    assert "403" in msg
+
+
+def test_run_once_delivers_to_healthy_chats_and_preserves_existing_state(tmp_path: Path):
+    state_file = tmp_path / "state.json"
+    state_file.write_text('{"fingerprint": "old-fp"}', encoding="utf-8")
+    delivered = []
+
+    def flaky_sender(tok, cid, path, cap):
+        if cid == "-100111":
+            raise RuntimeError("Forbidden")
+        delivered.append(cid)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        run_once(
+            state_file=state_file,
+            image_path=tmp_path / "card.png",
+            queue="GPV5.1",
+            token="tok",
+            chat_ids_raw="-100111, -100222",
+            fetcher=_sample_payload,
+            sender=flaky_sender,
+        )
+    assert delivered == ["-100222"]
+    assert "-100111" not in str(exc_info.value)
+    assert json.loads(state_file.read_text(encoding="utf-8"))["fingerprint"] == "old-fp"
+
+
+def test_build_caption_and_main_cli_flags(tmp_path: Path, monkeypatch):
+    snap = parse_snapshot(_sample_payload(), queue="GPV5.1")
+    caption = build_caption(snap)
+    assert "Черга 5.1" in caption
+    assert "Сьогодні" in caption
+    assert "Завтра: ще не опубліковано" in caption
+
+    monkeypatch.setattr("dtek_bot.main.fetch_schedule_json", _sample_payload)
+    monkeypatch.setenv("DTEK_QUEUE", "")
+    img_path = tmp_path / "cli.png"
+    state_file = tmp_path / "cli_state.json"
+    rc = main(
+        [
+            "--state-file",
+            str(state_file),
+            "--image-path",
+            str(img_path),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    assert img_path.exists()
+    assert not state_file.exists()
+

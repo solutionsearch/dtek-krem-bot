@@ -90,3 +90,43 @@ def test_missing_queue_raises_schedule_error():
     payload = {"fact": {"data": {ts_today: {"GPV1.1": _sample_hours({})}}}}
     with pytest.raises(ScheduleError, match="GPV5.1"):
         parse_snapshot(payload, queue="GPV5.1", now=now)
+
+
+def test_tomorrow_and_maybe_slots_affect_fingerprint():
+    now = dt.datetime(2026, 11, 25, 15, 30, tzinfo=KYIV)
+    ts_today = str(int(dt.datetime(2026, 11, 25, 0, 0, tzinfo=KYIV).timestamp()))
+    ts_tmrw = str(int(dt.datetime(2026, 11, 26, 0, 0, tzinfo=KYIV).timestamp()))
+    base_payload = {
+        "attention": {"text": ""},
+        "fact": {
+            "update": "25.11.2026 15:00",
+            "data": {ts_today: {"GPV5.1": _sample_hours({"1": "yes"})}},
+        },
+    }
+    with_tmrw = {
+        "attention": {"text": ""},
+        "fact": {
+            "update": "25.11.2026 15:00",
+            "data": {
+                ts_today: {"GPV5.1": _sample_hours({"1": "yes"})},
+                ts_tmrw: {
+                    "GPV5.1": _sample_hours(
+                        {"3": "msecond", "4": "maybe", "5": "mfirst"}
+                    )
+                },
+            },
+        },
+    }
+    snap_base = parse_snapshot(base_payload, queue="GPV5.1", now=now)
+    snap_tmrw = parse_snapshot(with_tmrw, queue="GPV5.1", now=now)
+    assert snap_tmrw.tomorrow is not None
+    assert snap_tmrw.tomorrow.date == dt.date(2026, 11, 26)
+    assert snap_tmrw.tomorrow.outages == (("02:30", "04:30", "maybe"),)
+    assert snap_base.fingerprint != snap_tmrw.fingerprint
+
+
+def test_empty_fact_data_raises_schedule_error():
+    now = dt.datetime(2026, 11, 25, 12, 0, tzinfo=KYIV)
+    with pytest.raises(ScheduleError, match="fact.data"):
+        parse_snapshot({"fact": {"data": {}}}, queue="GPV5.1", now=now)
+

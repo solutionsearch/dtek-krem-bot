@@ -94,10 +94,12 @@ def send_photo(
         with open_fn(req, timeout=25) as resp:  # type: ignore[attr-defined]
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Telegram API HTTP {exc.code} for chat {chat_id}: {detail}") from exc
+        detail = exc.read().decode("utf-8", errors="replace").replace(chat_id, "[redacted]")
+        raise RuntimeError(f"Telegram API HTTP {exc.code}: {detail}") from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"Telegram network error for chat {chat_id}: {exc.reason}") from exc
+        reason = str(exc.reason).replace(chat_id, "[redacted]")
+        raise RuntimeError(f"Telegram network error: {reason}") from exc
 
     if not isinstance(data, dict) or not data.get("ok"):
-        raise RuntimeError(f"Telegram API returned error for chat {chat_id}: {data}")
+        safe_data = json.dumps(data, ensure_ascii=False).replace(chat_id, "[redacted]")
+        raise RuntimeError(f"Telegram API returned error: {safe_data}")

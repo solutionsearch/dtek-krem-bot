@@ -63,8 +63,16 @@ def run_once(
 
     caption = build_caption(snapshot)
     send_fn = sender or send_photo
-    for chat_id in chat_ids:
-        send_fn(token.strip(), chat_id, image_path, caption)
+    errors: list[str] = []
+    for idx, chat_id in enumerate(chat_ids, start=1):
+        try:
+            send_fn(token.strip(), chat_id, image_path, caption)
+        except Exception as exc:  # noqa: BLE001
+            safe_err = str(exc).replace(chat_id, "[redacted]")
+            errors.append(f"recipient #{idx}: {safe_err}")
+
+    if errors:
+        raise RuntimeError("Delivery failed for " + "; ".join(errors))
 
     _save_fingerprint(state_file, snapshot.fingerprint)
     return True
