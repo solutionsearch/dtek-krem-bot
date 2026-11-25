@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import urllib.request
+from dataclasses import dataclass
+from typing import Any
+from zoneinfo import ZoneInfo
+
+KYIV_TZ = ZoneInfo("Europe/Kyiv")
+DEFAULT_DATA_URL = (
+    "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/kyiv-region.json"
+)
+
+_HOUR_TO_SLOTS: dict[str, tuple[str, str]] = {
+    "yes": ("on", "on"),
+    "no": ("off", "off"),
+    "first": ("off", "on"),
+    "second": ("on", "off"),
+    "maybe": ("maybe", "maybe"),
+    "mfirst": ("maybe", "on"),
+    "msecond": ("on", "maybe"),
+}
+
+
+class ScheduleError(Exception):
+    """Raised when upstream outage data is missing or malformed."""
+
+
+@dataclass(frozen=True)
+class DaySchedule:
+    """Normalized 48 half-hour slots and merged outage intervals for one calendar day."""
+
+    date: dt.date
+    slots: tuple[str, ...]
+    outages: tuple[tuple[str, str, str], ...]
+
+
+@dataclass(frozen=True)
+class OutageSnapshot:
+    """Parsed schedule snapshot and deterministic change-detection fingerprint."""
+
+    queue: str
+    update_text: str
+    attention_text: str
+    today: DaySchedule
+    tomorrow: DaySchedule | None
+    fingerprint: str
+
+
+def fetch_schedule_json(url: str = DEFAULT_DATA_URL, timeout: int = 20) -> dict[str, Any]:
+    """Fetch and decode the Kyiv Oblast outage JSON feed."""
+    req = urllib.request.Request(url, headers={"User-Agent": "dtek-krem-notifier/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _format_slot_time(slot_index: int) -> str:
+    total_minutes = slot_index * 30
+    hours, minutes = divmod(total_minutes, 60)
+    return f"{hours:02d}:{minutes:02d}"
+
+
+def _merge_outages(slots: tuple[str, ...]) -> tuple[tuple[str, str, str], ...]:
+    intervals: list[tuple[str, str, str]] = []
+    idx = 0
+    while idx < len(slots):
+        kind = slots[idx]
+        if kind not in ("off", "maybe"):
+            idx += 1
+            continue
+        start = idx
+        while idx < len(slots) and slots[idx] == kind:
+            idx += 1
+        intervals.append((_format_slot_time(start), _format_slot_time(idx), kind))
+    return tuple(intervals)
+
+
+def _build_day_schedule(day_date: dt.date, queue_hours: dict[str, Any]) -> DaySchedule:
+    slots: list[str] = []
+    for hour in range(1, 25):
+        raw_state = queue_hours.get(str(hour))
+        pair = _HOUR_TO_SLOTS.get(raw_state)
+        if pair is None:
+            raise ScheduleError(f"Unknown or missing state {raw_state!r} for hour {hour} on {day_date}")
+        slots.extend(pair)
+    slot_tuple = tuple(slots)
+    return DaySchedule(date=day_date, slots=slot_tuple, outages=_merge_outages(slot_tuple))
+
+
+def parse_snapshot(
+    payload: dict[str, Any],
+    queue: str = "GPV5.1",
+    now: dt.datetime | None = None,
+) -> OutageSnapshot:
+    """Parse raw outage-data-ua payload into an OutageSnapshot for the given queue."""
+    fact = payload.get("fact")
+    if not isinstance(fact, dict):
+        raise ScheduleError("Missing 'fact' section in payload")
+    raw_data = fact.get("data")
+    if not isinstance(raw_data, dict) or not raw_data:
+        raise ScheduleError("Missing or empty 'fact.data' in payload")
+
+    current_kyiv = (now or dt.datetime.now(KYIV_TZ)).astimezone(KYIV_TZ)
+    today_date = current_kyiv.date()
+    tomorrow_date = today_date + dt.timedelta(days=1)
+
+    by_date: dict[dt.date, dict[str, Any]] = {}
+    for ts_key, day_groups in raw_data.items():
+        if not isinstance(day_groups, dict):
+            continue
+        try:
+            day_date = dt.datetime.fromtimestamp(int(ts_key), tz=KYIV_TZ).date()
+        except (TypeError, ValueError, OSError) as exc:
+            raise ScheduleError(f"Invalid day timestamp key {ts_key!r}") from exc
+        by_date[day_date] = day_groups
+
+    today_groups = by_date.get(today_date)
+    if not today_groups:
+        raise ScheduleError(f"Schedule data missing for {today_date.isoformat()}")
+    today_hours = today_groups.get(queue)
+    if not isinstance(today_hours, dict):
+        raise ScheduleError(f"Queue {queue!r} not found for {today_date.isoformat()}")
+    today_schedule = _build_day_schedule(today_date, today_hours)
+
+    tomorrow_schedule: DaySchedule | None = None
+    tomorrow_groups = by_date.get(tomorrow_date)
+    if tomorrow_groups:
+        tomorrow_hours = tomorrow_groups.get(queue)
+        if not isinstance(tomorrow_hours, dict):
+            raise ScheduleError(f"Queue {queue!r} not found for {tomorrow_date.isoformat()}")
+        tomorrow_schedule = _build_day_schedule(tomorrow_date, tomorrow_hours)
+
+    attention_obj = payload.get("attention") or {}
+    attention_text = (attention_obj.get("text") or "").strip() if isinstance(attention_obj, dict) else ""
+    update_text = str(fact.get("update") or "").strip()
+
+    fp_body = json.dumps(
+        {
+            "queue": queue,
+            "today": [today_schedule.date.isoformat(), list(today_schedule.slots)],
+            "tomorrow": (
+                [tomorrow_schedule.date.isoformat(), list(tomorrow_schedule.slots)]
+                if tomorrow_schedule
+                else None
+            ),
+            "attention": attention_text,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    fingerprint = hashlib.sha256(fp_body.encode("utf-8")).hexdigest()
+
+    return OutageSnapshot(
+        queue=queue,
+        update_text=update_text,
+        attention_text=attention_text,
+        today=today_schedule,
+        tomorrow=tomorrow_schedule,
+        fingerprint=fingerprint,
+    )

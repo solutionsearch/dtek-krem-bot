@@ -1,0 +1,92 @@
+import datetime as dt
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from dtek_bot.schedule import ScheduleError, parse_snapshot
+
+KYIV = ZoneInfo("Europe/Kyiv")
+
+
+def _sample_hours(overrides: dict[str, str]) -> dict[str, str]:
+    hours = {str(i): "yes" for i in range(1, 25)}
+    hours.update(overrides)
+    return hours
+
+
+def test_half_hour_merge_and_midnight_end():
+    now = dt.datetime(2026, 11, 25, 15, 30, tzinfo=KYIV)
+    ts_today = str(int(dt.datetime(2026, 11, 25, 0, 0, tzinfo=KYIV).timestamp()))
+    payload = {
+        "lastUpdated": "2026-11-25T13:21:25Z",
+        "attention": {"text": "Стабілізаційні відключення"},
+        "fact": {
+            "update": "25.11.2026 10:35",
+            "today": int(ts_today),
+            "data": {
+                ts_today: {
+                    "GPV5.1": _sample_hours(
+                        {
+                            "10": "second",
+                            "11": "no",
+                            "24": "no",
+                        }
+                    )
+                }
+            },
+        },
+    }
+    snap = parse_snapshot(payload, queue="GPV5.1", now=now)
+    assert snap.today.date == dt.date(2026, 11, 25)
+    assert len(snap.today.slots) == 48
+    assert snap.today.outages == (
+        ("09:30", "11:00", "off"),
+        ("23:00", "24:00", "off"),
+    )
+    assert snap.tomorrow is None
+
+
+def test_midnight_rollover_resolves_by_kyiv_calendar_date():
+    now = dt.datetime(2026, 11, 26, 0, 5, tzinfo=KYIV)
+    ts_yesterday = str(int(dt.datetime(2026, 11, 25, 0, 0, tzinfo=KYIV).timestamp()))
+    ts_today = str(int(dt.datetime(2026, 11, 26, 0, 0, tzinfo=KYIV).timestamp()))
+    payload = {
+        "attention": {"text": ""},
+        "fact": {
+            "update": "25.11.2026 23:00",
+            "today": int(ts_yesterday),
+            "data": {
+                ts_yesterday: {"GPV5.1": _sample_hours({"1": "no"})},
+                ts_today: {"GPV5.1": _sample_hours({"2": "first"})},
+            },
+        },
+    }
+    snap = parse_snapshot(payload, queue="GPV5.1", now=now)
+    assert snap.today.date == dt.date(2026, 11, 26)
+    assert snap.today.outages == (("01:00", "01:30", "off"),)
+    assert snap.tomorrow is None
+
+
+def test_fingerprint_ignores_last_updated_and_clock_minute():
+    t1 = dt.datetime(2026, 11, 25, 10, 0, tzinfo=KYIV)
+    t2 = dt.datetime(2026, 11, 25, 10, 5, tzinfo=KYIV)
+    ts_today = str(int(dt.datetime(2026, 11, 25, 0, 0, tzinfo=KYIV).timestamp()))
+    base = {
+        "lastUpdated": "2026-11-25T08:00:00Z",
+        "attention": {"text": "Info"},
+        "fact": {
+            "update": "25.11.2026 09:00",
+            "today": int(ts_today),
+            "data": {ts_today: {"GPV5.1": _sample_hours({"5": "no"})}},
+        },
+    }
+    alt = {**base, "lastUpdated": "2026-11-25T08:05:00Z"}
+    assert parse_snapshot(base, now=t1).fingerprint == parse_snapshot(alt, now=t2).fingerprint
+
+
+def test_missing_queue_raises_schedule_error():
+    now = dt.datetime(2026, 11, 25, 12, 0, tzinfo=KYIV)
+    ts_today = str(int(dt.datetime(2026, 11, 25, 0, 0, tzinfo=KYIV).timestamp()))
+    payload = {"fact": {"data": {ts_today: {"GPV1.1": _sample_hours({})}}}}
+    with pytest.raises(ScheduleError, match="GPV5.1"):
+        parse_snapshot(payload, queue="GPV5.1", now=now)
