@@ -1,0 +1,65 @@
+name: DTEK Kyiv Oblast Schedule Notifier
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_send:
+        description: "Отправить карточку принудительно, даже если график не менялся"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: dtek-krem-notify
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Cyrillic font and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          pip install -r requirements.txt
+
+      - name: Restore last sent state
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/state.json
+          key: dtek-state-${{ github.run_id }}
+          restore-keys: dtek-state-
+
+      - name: Check schedule and notify Telegram
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          DTEK_QUEUE: ${{ vars.DTEK_QUEUE || 'GPV5.1' }}
+          FORCE_SEND: ${{ inputs.force_send || false }}
+        run: |
+          ARGS="--state-file .cache/state.json --image-path .cache/schedule.png"
+          if [ "$FORCE_SEND" = "true" ]; then
+            ARGS="$ARGS --force-send"
+          fi
+          PYTHONPATH=src python -m dtek_bot.main $ARGS
+
+      - name: Save sent state
+        if: success() && hashFiles('.cache/state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/state.json
+          key: dtek-state-${{ github.run_id }}
