@@ -31,11 +31,8 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install Cyrillic font and Python dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-dejavu-core
-          pip install -r requirements.txt
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
 
       - name: Restore last sent state
         uses: actions/cache/restore@v4

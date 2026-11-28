@@ -30,8 +30,9 @@ def test_render_card_with_today_and_tomorrow_light_utility_style(tmp_path: Path)
     assert out.exists()
     with Image.open(out) as img:
         assert img.format == "PNG"
-        assert img.width >= 1000 and img.height >= 450
-        # Authentic light-mode utility canvas (#F7F8FA) instead of dark-mode AI slate
+        assert img.width >= 1100
+        # Compact card without summary box or legend; light utility canvas (#F7F8FA)
+        assert img.height < 460
         assert img.getpixel((4, 4)) == (247, 248, 250)
 
 
@@ -48,4 +49,5 @@ def test_render_card_without_tomorrow(tmp_path: Path):
     out = render_schedule_card(snap, tmp_path / "card_no_tmrw.png", now=now)
     assert out.exists() and out.stat().st_size > 1024
     with Image.open(out) as img:
+        assert img.height < 400
         assert img.getpixel((4, 4)) == (247, 248, 250)
