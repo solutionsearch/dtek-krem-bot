@@ -130,3 +130,23 @@ def test_empty_fact_data_raises_schedule_error():
     with pytest.raises(ScheduleError, match="fact.data"):
         parse_snapshot({"fact": {"data": {}}}, queue="GPV5.1", now=now)
 
+
+def test_fingerprint_ignores_date_only_change_in_attention():
+    now = dt.datetime(2026, 11, 29, 0, 10, tzinfo=KYIV)
+    ts_today = str(int(dt.datetime(2026, 11, 29, 0, 0, tzinfo=KYIV).timestamp()))
+    p1 = {
+        "attention": {"text": "За наказом НЕК Укренерго 28.11 діють стабілізаційні відключення."},
+        "fact": {"data": {ts_today: {"GPV5.1": _sample_hours({"1": "no"})}}},
+    }
+    p2 = {
+        "attention": {"text": "За наказом НЕК Укренерго 29.11 діють стабілізаційні відключення."},
+        "fact": {"data": {ts_today: {"GPV5.1": _sample_hours({"1": "no"})}}},
+    }
+    p_emerg = {
+        "attention": {"text": "За наказом НЕК Укренерго 29.11 діють екстрені відключення."},
+        "fact": {"data": {ts_today: {"GPV5.1": _sample_hours({"1": "no"})}}},
+    }
+    assert parse_snapshot(p1, now=now).fingerprint == parse_snapshot(p2, now=now).fingerprint
+    assert parse_snapshot(p2, now=now).fingerprint != parse_snapshot(p_emerg, now=now).fingerprint
+
+

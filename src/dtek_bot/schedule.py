@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
@@ -136,6 +137,7 @@ def parse_snapshot(
     attention_text = (attention_obj.get("text") or "").strip() if isinstance(attention_obj, dict) else ""
     update_text = str(fact.get("update") or "").strip()
 
+    normalized_attention = re.sub(r"\b\d{2}\.\d{2}(?:\.\d{4})?\b", "<DATE>", attention_text)
     fp_body = json.dumps(
         {
             "queue": queue,
@@ -145,7 +147,7 @@ def parse_snapshot(
                 if tomorrow_schedule
                 else None
             ),
-            "attention": attention_text,
+            "attention": normalized_attention,
         },
         sort_keys=True,
         ensure_ascii=False,
