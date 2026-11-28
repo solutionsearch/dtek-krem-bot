@@ -161,7 +161,8 @@ def test_run_once_delivers_to_healthy_chats_and_preserves_existing_state(tmp_pat
 def test_build_caption_and_main_cli_flags(tmp_path: Path, monkeypatch):
     snap = parse_snapshot(_sample_payload(), queue="GPV5.1")
     caption = build_caption(snap)
-    assert "Черга 5.1" in caption
+    assert "Київська обл." not in caption
+    assert "Черга 5.1" not in caption
     assert "Сьогодні" in caption
     assert "Завтра: ще не опубліковано" in caption
 

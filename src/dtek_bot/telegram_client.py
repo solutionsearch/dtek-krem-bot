@@ -29,14 +29,12 @@ def _format_day_caption(label: str, day: DaySchedule | None) -> str:
 
 def build_caption(snapshot: OutageSnapshot) -> str:
     """Build a concise Ukrainian photo caption summarizing Today and Tomorrow."""
-    queue_label = snapshot.queue.removeprefix("GPV").strip()
     lines = [
-        f"Київська обл. · Черга {queue_label}",
         _format_day_caption("Сьогодні", snapshot.today),
         _format_day_caption("Завтра", snapshot.tomorrow),
     ]
     if snapshot.update_text:
-        lines.append(f"Оновлено ДТЕК: {snapshot.update_text}")
+        lines.append(f"Оновлено: {snapshot.update_text}")
     return "\n".join(lines)[:1024]
 
 
