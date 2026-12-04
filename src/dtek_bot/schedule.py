@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 DEFAULT_DATA_URL = (
-    "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/kyiv-region.json"
+    "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json"
 )
 
 _HOUR_TO_SLOTS: dict[str, tuple[str, str]] = {

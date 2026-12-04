@@ -3,7 +3,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from dtek_bot.schedule import ScheduleError, parse_snapshot
+from dtek_bot.schedule import DEFAULT_DATA_URL, ScheduleError, parse_snapshot
 
 KYIV = ZoneInfo("Europe/Kyiv")
 
@@ -148,5 +148,13 @@ def test_fingerprint_ignores_date_only_change_in_attention():
     }
     assert parse_snapshot(p1, now=now).fingerprint == parse_snapshot(p2, now=now).fingerprint
     assert parse_snapshot(p2, now=now).fingerprint != parse_snapshot(p_emerg, now=now).fingerprint
+
+
+def test_default_data_url_points_to_uapowerguardkit():
+    assert (
+        DEFAULT_DATA_URL
+        == "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json"
+    )
+
 
 
