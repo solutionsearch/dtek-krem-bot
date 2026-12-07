@@ -3,7 +3,9 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import re
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
@@ -12,6 +14,9 @@ from zoneinfo import ZoneInfo
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 DEFAULT_DATA_URL = (
     "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json"
+)
+API_DATA_URL = (
+    "https://api.github.com/repos/uapowerguardkit/outage-data-ua/contents/data/kyiv-region.json"
 )
 
 _HOUR_TO_SLOTS: dict[str, tuple[str, str]] = {
@@ -50,11 +55,27 @@ class OutageSnapshot:
     fingerprint: str
 
 
-def fetch_schedule_json(url: str = DEFAULT_DATA_URL, timeout: int = 20) -> dict[str, Any]:
-    """Fetch and decode the Kyiv Oblast outage JSON feed."""
-    req = urllib.request.Request(url, headers={"User-Agent": "dtek-krem-notifier/1.0"})
+def _fetch_json(url: str, headers: dict[str, str], timeout: int) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_schedule_json(url: str | None = None, timeout: int = 20) -> dict[str, Any]:
+    """Fetch and decode the Kyiv Oblast outage JSON feed (preferring fresh GitHub API)."""
+    base_headers = {"User-Agent": "dtek-krem-notifier/1.0"}
+    if url is not None:
+        return _fetch_json(url, base_headers, timeout)
+
+    api_headers = {**base_headers, "Accept": "application/vnd.github.raw+json"}
+    gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if gh_token:
+        api_headers["Authorization"] = f"Bearer {gh_token}"
+
+    try:
+        return _fetch_json(API_DATA_URL, api_headers, timeout)
+    except (urllib.error.HTTPError, urllib.error.URLError):
+        return _fetch_json(DEFAULT_DATA_URL, base_headers, timeout)
 
 
 def _format_slot_time(slot_index: int) -> str:

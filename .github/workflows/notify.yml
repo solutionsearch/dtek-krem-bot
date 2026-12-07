@@ -47,6 +47,7 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           DTEK_QUEUE: ${{ vars.DTEK_QUEUE || 'GPV5.1' }}
           FORCE_SEND: ${{ inputs.force_send || false }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           ARGS="--state-file .cache/state.json --image-path .cache/schedule.png"
           if [ "$FORCE_SEND" = "true" ]; then

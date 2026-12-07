@@ -1,9 +1,18 @@
 import datetime as dt
+import io
+import json
+import urllib.error
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from dtek_bot.schedule import DEFAULT_DATA_URL, ScheduleError, parse_snapshot
+from dtek_bot.schedule import (
+    API_DATA_URL,
+    DEFAULT_DATA_URL,
+    ScheduleError,
+    fetch_schedule_json,
+    parse_snapshot,
+)
 
 KYIV = ZoneInfo("Europe/Kyiv")
 
@@ -155,6 +164,34 @@ def test_default_data_url_points_to_uapowerguardkit():
         DEFAULT_DATA_URL
         == "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json"
     )
+
+
+def test_fetch_schedule_json_falls_back_to_raw_on_api_error(monkeypatch):
+    seen_urls = []
+
+    class FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=20):
+        seen_urls.append(req.full_url)
+        if req.full_url == API_DATA_URL:
+            raise urllib.error.HTTPError(req.full_url, 403, "rate limit", {}, io.BytesIO(b""))
+        return FakeResp(json.dumps({"ok": True}).encode("utf-8"))
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    data = fetch_schedule_json()
+    assert data == {"ok": True}
+    assert seen_urls == [API_DATA_URL, DEFAULT_DATA_URL]
 
 
 
