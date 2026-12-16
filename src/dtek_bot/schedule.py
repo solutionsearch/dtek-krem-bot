@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import re
-import urllib.error
+import sys
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
@@ -29,9 +30,20 @@ _HOUR_TO_SLOTS: dict[str, tuple[str, str]] = {
     "msecond": ("on", "maybe"),
 }
 
+# One character per half-hour slot: compact, human-readable day "code" kept in state.
+_SLOT_CODES = {"on": ".", "off": "X", "maybe": "?"}
+
+# Anything urlopen/json can throw for a bad or unreachable source. URLError, HTTPError,
+# TimeoutError and ConnectionError are all OSError; JSONDecodeError/UnicodeDecodeError are ValueError.
+_FETCH_ERRORS = (OSError, http.client.HTTPException, ValueError)
+
 
 class ScheduleError(Exception):
     """Raised when upstream outage data is missing or malformed."""
+
+
+class ScheduleNotReady(ScheduleError):
+    """Upstream has no data for the current Kyiv date yet (typically right after midnight)."""
 
 
 @dataclass(frozen=True)
@@ -41,6 +53,11 @@ class DaySchedule:
     date: dt.date
     slots: tuple[str, ...]
     outages: tuple[tuple[str, str, str], ...]
+
+    @property
+    def code(self) -> str:
+        """48-char slot string ('.' on, 'X' off, '?' maybe) used to detect real changes per date."""
+        return "".join(_SLOT_CODES[s] for s in self.slots)
 
 
 @dataclass(frozen=True)
@@ -53,12 +70,21 @@ class OutageSnapshot:
     today: DaySchedule
     tomorrow: DaySchedule | None
     fingerprint: str
+    last_updated: str = ""
+
+
+def normalize_attention(text: str) -> str:
+    """Strip DD.MM(.YYYY) dates so the nightly '16.12' -> '17.12' banner edit is not a change."""
+    return re.sub(r"\b\d{2}\.\d{2}(?:\.\d{4})?\b", "<DATE>", text.strip())
 
 
 def _fetch_json(url: str, headers: dict[str, str], timeout: int) -> dict[str, Any]:
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Unexpected JSON root type {type(data).__name__}")
+    return data
 
 
 def fetch_schedule_json(url: str | None = None, timeout: int = 20) -> dict[str, Any]:
@@ -74,7 +100,13 @@ def fetch_schedule_json(url: str | None = None, timeout: int = 20) -> dict[str, 
 
     try:
         return _fetch_json(API_DATA_URL, api_headers, timeout)
-    except (urllib.error.HTTPError, urllib.error.URLError):
+    except _FETCH_ERRORS as exc:
+        # raw.githubusercontent.com is CDN-cached for up to 5 min, so it is only a fallback;
+        # main.run_once refuses data older than what was already sent.
+        print(
+            f"warning: GitHub API fetch failed ({exc.__class__.__name__}: {exc}); using raw CDN copy",
+            file=sys.stderr,
+        )
         return _fetch_json(DEFAULT_DATA_URL, base_headers, timeout)
 
 
@@ -134,31 +166,34 @@ def parse_snapshot(
             continue
         try:
             day_date = dt.datetime.fromtimestamp(int(ts_key), tz=KYIV_TZ).date()
-        except (TypeError, ValueError, OSError) as exc:
-            raise ScheduleError(f"Invalid day timestamp key {ts_key!r}") from exc
+        except (TypeError, ValueError, OSError, OverflowError):
+            print(f"warning: skipping invalid day key {ts_key!r}", file=sys.stderr)
+            continue
         by_date[day_date] = day_groups
 
     today_groups = by_date.get(today_date)
     if not today_groups:
-        raise ScheduleError(f"Schedule data missing for {today_date.isoformat()}")
+        raise ScheduleNotReady(f"Schedule data missing for {today_date.isoformat()}")
     today_hours = today_groups.get(queue)
     if not isinstance(today_hours, dict):
         raise ScheduleError(f"Queue {queue!r} not found for {today_date.isoformat()}")
     today_schedule = _build_day_schedule(today_date, today_hours)
 
+    # Tomorrow is best-effort: a half-published or odd entry means "not published yet",
+    # never a crashed run that also hides today's (valid) schedule.
     tomorrow_schedule: DaySchedule | None = None
-    tomorrow_groups = by_date.get(tomorrow_date)
-    if tomorrow_groups:
-        tomorrow_hours = tomorrow_groups.get(queue)
-        if not isinstance(tomorrow_hours, dict):
-            raise ScheduleError(f"Queue {queue!r} not found for {tomorrow_date.isoformat()}")
-        tomorrow_schedule = _build_day_schedule(tomorrow_date, tomorrow_hours)
+    tomorrow_hours = (by_date.get(tomorrow_date) or {}).get(queue)
+    if isinstance(tomorrow_hours, dict):
+        try:
+            tomorrow_schedule = _build_day_schedule(tomorrow_date, tomorrow_hours)
+        except ScheduleError as exc:
+            print(f"warning: ignoring incomplete tomorrow schedule: {exc}", file=sys.stderr)
 
     attention_obj = payload.get("attention") or {}
     attention_text = (attention_obj.get("text") or "").strip() if isinstance(attention_obj, dict) else ""
     update_text = str(fact.get("update") or "").strip()
 
-    normalized_attention = re.sub(r"\b\d{2}\.\d{2}(?:\.\d{4})?\b", "<DATE>", attention_text)
+    normalized_attention = normalize_attention(attention_text)
     fp_body = json.dumps(
         {
             "queue": queue,
@@ -182,4 +217,5 @@ def parse_snapshot(
         today=today_schedule,
         tomorrow=tomorrow_schedule,
         fingerprint=fingerprint,
+        last_updated=str(payload.get("lastUpdated") or "").strip(),
     )

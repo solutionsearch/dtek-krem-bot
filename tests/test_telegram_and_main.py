@@ -8,154 +8,318 @@ import pytest
 
 from dtek_bot.main import main, run_once
 from dtek_bot.schedule import KYIV_TZ, parse_snapshot
-from dtek_bot.telegram_client import build_caption, parse_chat_ids, send_photo
+from dtek_bot.telegram_client import TelegramError, build_caption, parse_chat_ids, send_photo
+
+
+def _ts(day: dt.date) -> str:
+    return str(int(dt.datetime(day.year, day.month, day.day, tzinfo=KYIV_TZ).timestamp()))
+
+
+def _hours(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    hours = {str(i): "yes" for i in range(1, 25)}
+    hours.update(overrides or {})
+    return hours
+
+
+def _payload(days: dict[dt.date, dict[str, str]], *, attention: str = "", last_updated: str = ""):
+    return {
+        "lastUpdated": last_updated,
+        "attention": {"text": attention},
+        "fact": {
+            "update": "25.11.2026 10:35",
+            "data": {_ts(day): {"GPV5.1": _hours(hours)} for day, hours in days.items()},
+        },
+    }
 
 
 def _sample_payload():
-    now = dt.datetime.now(KYIV_TZ)
-    ts_today = str(
-        int(dt.datetime(now.year, now.month, now.day, 0, 0, tzinfo=KYIV_TZ).timestamp())
+    today = dt.datetime.now(KYIV_TZ).date()
+    return _payload({today: {}}, attention="Стабілізаційні відключення")
+
+
+class _Recorder:
+    """Fake sender: records (chat_id, photo) and returns a file_id for uploads only if asked."""
+
+    def __init__(self, fail: dict[str, Exception] | None = None, file_id: str | None = None):
+        self.calls: list[tuple[str, object]] = []
+        self.fail = fail or {}
+        self.file_id = file_id
+
+    def __call__(self, tok, chat_id, photo, caption):
+        self.calls.append((chat_id, photo))
+        if chat_id in self.fail:
+            raise self.fail[chat_id]
+        return self.file_id if isinstance(photo, Path) else None
+
+    @property
+    def chats(self) -> list[str]:
+        return [c for c, _ in self.calls]
+
+
+def _run(tmp_path: Path, payload, sender, *, now=None, chats="1, 2", **kwargs):
+    return run_once(
+        state_file=tmp_path / "state.json",
+        image_path=tmp_path / "card.png",
+        queue="GPV5.1",
+        token="tok",
+        chat_ids_raw=chats,
+        fetcher=lambda: payload,
+        sender=sender,
+        now=now,
+        **kwargs,
     )
-    return {
-        "attention": {"text": "Стабілізаційні відключення"},
-        "fact": {
-            "update": "25.11.2026 10:35",
-            "today": int(ts_today),
-            "data": {ts_today: {"GPV5.1": {str(i): "yes" for i in range(1, 25)}}},
-        },
-    }
 
 
 def test_parse_chat_ids_strips_whitespace_and_empties():
     assert parse_chat_ids(" 11111 , , -10022222 ") == ["11111", "-10022222"]
 
 
-def test_run_once_skips_when_fingerprint_unchanged(tmp_path: Path):
-    state_file = tmp_path / ".cache" / "state.json"
-    img_path = tmp_path / "card.png"
-    sent = []
+def test_run_once_skips_when_unchanged(tmp_path: Path):
     payload = _sample_payload()
+    first = _Recorder()
+    assert _run(tmp_path, payload, first).sent == ["recipient #1", "recipient #2"]
+    assert first.chats == ["1", "2"]
+    assert all(isinstance(photo, Path) and photo.exists() for _, photo in first.calls)
 
-    assert (
-        run_once(
-            state_file=state_file,
-            image_path=img_path,
-            queue="GPV5.1",
-            token="tok",
-            chat_ids_raw="123, 456",
-            fetcher=lambda: payload,
-            sender=lambda tok, cid, path, cap: sent.append((cid, path.exists())),
-        )
-        is True
-    )
-    assert sent == [("123", True), ("456", True)]
-
-    sent.clear()
-    assert (
-        run_once(
-            state_file=state_file,
-            image_path=img_path,
-            queue="GPV5.1",
-            token="tok",
-            chat_ids_raw="123, 456",
-            fetcher=lambda: payload,
-            sender=lambda tok, cid, path, cap: sent.append((cid, path.exists())),
-        )
-        is False
-    )
-    assert sent == []
+    second = _Recorder()
+    result = _run(tmp_path, payload, second)
+    assert result.sent == [] and second.calls == []
+    assert result.state_changed is False
 
 
 def test_corrupted_state_file_recovers_and_sends(tmp_path: Path):
-    state_file = tmp_path / "state.json"
-    state_file.write_text("{corrupt", encoding="utf-8")
-    sent = []
-    assert (
-        run_once(
-            state_file=state_file,
-            image_path=tmp_path / "card.png",
-            queue="GPV5.1",
-            token="tok",
-            chat_ids_raw="123",
-            fetcher=_sample_payload,
-            sender=lambda tok, cid, path, cap: sent.append(cid),
-        )
-        is True
+    (tmp_path / "state.json").write_text("{corrupt", encoding="utf-8")
+    rec = _Recorder()
+    assert _run(tmp_path, _sample_payload(), rec, chats="123").sent == ["recipient #1"]
+    state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert state["version"] == 2 and state["days"] and state["retry"] == []
+
+
+def test_midnight_rollover_does_not_resend_same_schedule(tmp_path: Path):
+    """Replays the real 16->17.12 night: 23:59 send, 00:01 duplicate (old bug), 00:05 real change."""
+    d16, d17 = dt.date(2026, 12, 16), dt.date(2026, 12, 17)
+    tmrw = {"1": "no", "2": "no", "3": "no", "4": "first", "8": "no", "11": "first"}
+    before = _payload(
+        {d16: {"1": "no"}, d17: tmrw},
+        attention="За наказом НЕК Укренерго 16.12 діють стабілізаційні відключення.",
+        last_updated="2026-12-16T21:56:11Z",
     )
-    assert sent == ["123"]
-    assert "fingerprint" in json.loads(state_file.read_text(encoding="utf-8"))
+    after_midnight = _payload(
+        {d17: tmrw},
+        attention="За наказом НЕК Укренерго 17.12 діють стабілізаційні відключення.",
+        last_updated="2026-12-16T22:01:50Z",
+    )
+    real_change = _payload(
+        {d17: {**tmrw, "11": "no"}},
+        attention="За наказом НЕК Укренерго 17.12 діють стабілізаційні відключення.",
+        last_updated="2026-12-16T22:06:07Z",
+    )
+
+    rec = _Recorder()
+    assert _run(tmp_path, before, rec, now=dt.datetime(2026, 12, 16, 23, 59, tzinfo=KYIV_TZ)).sent
+    rec.calls.clear()
+    assert _run(tmp_path, after_midnight, rec, now=dt.datetime(2026, 12, 17, 0, 1, tzinfo=KYIV_TZ)).sent == []
+    assert rec.calls == []
+    assert _run(tmp_path, real_change, rec, now=dt.datetime(2026, 12, 17, 0, 5, tzinfo=KYIV_TZ)).sent
+    assert rec.chats == ["1", "2"]
 
 
-def test_send_failure_does_not_update_state(tmp_path: Path):
-    state_file = tmp_path / "state.json"
-
-    def boom(tok, cid, path, cap):
-        if cid == "2":
-            raise RuntimeError("telegram 500")
-
-    with pytest.raises(RuntimeError, match="telegram 500"):
-        run_once(
-            state_file=state_file,
-            image_path=tmp_path / "card.png",
-            queue="GPV5.1",
-            token="tok",
-            chat_ids_raw="1,2",
-            fetcher=_sample_payload,
-            sender=boom,
-        )
-    assert not state_file.exists()
+def test_tomorrow_publication_and_attention_change_are_news(tmp_path: Path):
+    now = dt.datetime(2026, 12, 16, 18, 0, tzinfo=KYIV_TZ)
+    d16, d17 = dt.date(2026, 12, 16), dt.date(2026, 12, 17)
+    rec = _Recorder()
+    _run(tmp_path, _payload({d16: {}}, attention="A"), rec, now=now, chats="1")
+    assert _run(tmp_path, _payload({d16: {}, d17: {"5": "no"}}, attention="A"), rec, now=now, chats="1").sent
+    assert _run(tmp_path, _payload({d16: {}, d17: {"5": "no"}}, attention="B"), rec, now=now, chats="1").sent
+    assert len(rec.calls) == 3
 
 
-def test_send_photo_redacts_token_and_chat_id_on_error(tmp_path: Path):
+def test_failed_recipient_is_retried_alone_next_run(tmp_path: Path):
+    payload = _sample_payload()
+    chats = "111111111, 222222222"
+    flaky = _Recorder(fail={"222222222": RuntimeError("telegram 502 for 222222222")})
+    result = _run(tmp_path, payload, flaky, chats=chats)
+    assert result.sent == ["recipient #1"]
+    assert result.failed == ["recipient #2: telegram 502 for [redacted]"]
+    assert result.state_changed is True
+    state_text = (tmp_path / "state.json").read_text(encoding="utf-8")
+    assert "222222222" not in state_text  # only a keyed hash of the chat id is stored
+
+    healed = _Recorder()
+    assert _run(tmp_path, payload, healed, chats=chats).sent == ["recipient #2"]
+    assert healed.chats == ["222222222"]  # recipient #1 is not spammed again
+
+    idle = _Recorder()
+    assert _run(tmp_path, payload, idle, chats=chats).sent == [] and idle.calls == []
+
+
+def test_permanently_broken_chat_is_dropped_not_retried(tmp_path: Path):
+    payload = _sample_payload()
+    blocked = TelegramError("Telegram API HTTP 403: bot was blocked by the user", permanent=True)
+    rec = _Recorder(fail={"-100111": blocked})
+    result = _run(tmp_path, payload, rec, chats="-100111, -100222")
+    assert result.sent == ["recipient #2"]
+    assert result.failed == [] and len(result.dropped) == 1
+    assert "-100111" not in result.dropped[0]
+
+    again = _Recorder(fail={"-100111": blocked})
+    assert _run(tmp_path, payload, again, chats="-100111, -100222").sent == []
+    assert again.calls == []
+
+
+def test_stale_fallback_copy_never_resends_old_schedule(tmp_path: Path):
+    now = dt.datetime(2026, 12, 7, 14, 20, tzinfo=KYIV_TZ)
+    d7 = dt.date(2026, 12, 7)
+    fresh = _payload({d7: {"15": "no"}}, last_updated="2026-12-07T12:12:24Z")
+    stale = _payload({d7: {"17": "no"}}, last_updated="2026-12-07T12:01:43Z")
+    rec = _Recorder()
+    assert _run(tmp_path, fresh, rec, now=now).sent
+    result = _run(tmp_path, stale, rec, now=now)
+    assert result.sent == [] and "stale" in result.note
+    assert len(rec.calls) == 2  # only the fresh send
+
+
+def test_legacy_v1_state_is_adopted_without_resend(tmp_path: Path):
+    payload = _sample_payload()
+    fp = parse_snapshot(payload, queue="GPV5.1").fingerprint
+    (tmp_path / "state.json").write_text(json.dumps({"fingerprint": fp}), encoding="utf-8")
+    rec = _Recorder()
+    result = _run(tmp_path, payload, rec)
+    assert result.sent == [] and rec.calls == []
+    assert result.state_changed is True
+    assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))["version"] == 2
+
+    (tmp_path / "state.json").write_text(json.dumps({"fingerprint": "old"}), encoding="utf-8")
+    assert _run(tmp_path, payload, rec).sent  # a different v1 fingerprint is real news
+
+
+def test_first_upload_file_id_is_reused_for_other_chats(tmp_path: Path):
+    rec = _Recorder(file_id="AgACFILE")
+    assert len(_run(tmp_path, _sample_payload(), rec, chats="1,2,3").sent) == 3
+    photos = [photo for _, photo in rec.calls]
+    assert isinstance(photos[0], Path)
+    assert photos[1:] == ["AgACFILE", "AgACFILE"]
+
+
+def test_rejected_file_id_falls_back_to_upload(tmp_path: Path):
+    calls = []
+
+    def sender(tok, chat_id, photo, caption):
+        calls.append((chat_id, "file_id" if isinstance(photo, str) else "upload"))
+        if isinstance(photo, str):
+            raise TelegramError("Telegram API HTTP 400: wrong file identifier")
+        return "AgACFILE"
+
+    result = _run(tmp_path, _sample_payload(), sender)
+    assert result.sent == ["recipient #1", "recipient #2"]
+    assert calls == [("1", "upload"), ("2", "file_id"), ("2", "upload")]
+
+
+def test_missing_today_after_midnight_waits_quietly(tmp_path: Path):
+    payload = _payload({dt.date(2026, 12, 16): {"1": "no"}})
+    rec = _Recorder()
+    result = _run(tmp_path, payload, rec, now=dt.datetime(2026, 12, 17, 0, 1, tzinfo=KYIV_TZ))
+    assert result.sent == [] and "waiting for upstream" in result.note
+    assert not (tmp_path / "state.json").exists()
+
+
+def test_send_photo_redacts_and_does_not_retry_blocked_chat(tmp_path: Path):
     img_path = tmp_path / "card.png"
     img_path.write_bytes(b"png-bytes")
+    attempts = []
 
     def http_fail(req, timeout=25):
+        attempts.append(req.full_url)
         raise urllib.error.HTTPError(
             req.full_url,
             403,
             "Forbidden",
             {},
-            io.BytesIO(b'{"ok":false,"description":"Forbidden: bot was blocked"}'),
+            io.BytesIO(b'{"ok":false,"description":"Forbidden: bot was blocked by -100999888777"}'),
         )
 
-    with pytest.raises(RuntimeError) as exc_info:
+    with pytest.raises(TelegramError) as exc_info:
         send_photo(
             token="secret-bot-token-123",
             chat_id="-100999888777",
-            image_path=img_path,
+            photo=img_path,
             caption="test",
             opener=http_fail,
+            sleep=lambda s: None,
         )
     msg = str(exc_info.value)
     assert "secret-bot-token-123" not in msg
     assert "-100999888777" not in msg
     assert "403" in msg
+    assert exc_info.value.permanent is True
+    assert len(attempts) == 1
 
 
-def test_run_once_delivers_to_healthy_chats_and_preserves_existing_state(tmp_path: Path):
-    state_file = tmp_path / "state.json"
-    state_file.write_text('{"fingerprint": "old-fp"}', encoding="utf-8")
-    delivered = []
+class _FakeResp:
+    def __init__(self, payload: dict):
+        self._body = json.dumps(payload).encode("utf-8")
 
-    def flaky_sender(tok, cid, path, cap):
-        if cid == "-100111":
-            raise RuntimeError("Forbidden")
-        delivered.append(cid)
+    def read(self) -> bytes:
+        return self._body
 
-    with pytest.raises(RuntimeError) as exc_info:
-        run_once(
-            state_file=state_file,
-            image_path=tmp_path / "card.png",
-            queue="GPV5.1",
-            token="tok",
-            chat_ids_raw="-100111, -100222",
-            fetcher=_sample_payload,
-            sender=flaky_sender,
-        )
-    assert delivered == ["-100222"]
-    assert "-100111" not in str(exc_info.value)
-    assert json.loads(state_file.read_text(encoding="utf-8"))["fingerprint"] == "old-fp"
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+_OK = {"ok": True, "result": {"photo": [{"file_id": "small"}, {"file_id": "AgACBIG"}]}}
+
+
+def test_send_photo_waits_out_rate_limit_and_returns_file_id(tmp_path: Path):
+    img_path = tmp_path / "card.png"
+    img_path.write_bytes(b"png-bytes")
+    slept, calls = [], []
+
+    def opener(req, timeout=25):
+        calls.append(req)
+        if len(calls) == 1:
+            body = b'{"ok":false,"error_code":429,"parameters":{"retry_after":3}}'
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(body))
+        return _FakeResp(_OK)
+
+    file_id = send_photo("tok", "42", img_path, "cap", opener=opener, sleep=slept.append)
+    assert file_id == "AgACBIG"
+    assert slept == [3.0]
+    assert len(calls) == 2
+
+
+def test_send_photo_by_file_id_sends_json_without_upload():
+    seen = []
+
+    def opener(req, timeout=25):
+        seen.append(req)
+        return _FakeResp(_OK)
+
+    send_photo("tok", "42", "AgACBIG", "cap", opener=opener)
+    assert seen[0].get_header("Content-type") == "application/json"
+    assert json.loads(seen[0].data) == {"chat_id": "42", "photo": "AgACBIG", "caption": "cap"}
+
+
+def test_main_exit_code_and_github_output_on_partial_failure(tmp_path: Path, monkeypatch):
+    out_file = tmp_path / "gh_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+    monkeypatch.setenv("TG_BOT_TOKEN", "tok")
+    monkeypatch.setenv("TG_CHAT_ID", "1,2")
+    monkeypatch.delenv("DTEK_QUEUE", raising=False)
+    monkeypatch.setattr("dtek_bot.main.fetch_schedule_json", _sample_payload)
+    monkeypatch.setattr("dtek_bot.main.send_photo", _Recorder(fail={"2": RuntimeError("timeout")}))
+    args = ["--state-file", str(tmp_path / "s.json"), "--image-path", str(tmp_path / "c.png")]
+
+    assert main(args) == 1  # red run, but the state is saved and only #2 will be retried
+    assert "state_changed=true" in out_file.read_text(encoding="utf-8")
+
+    out_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr("dtek_bot.main.send_photo", _Recorder())
+    assert main(args) == 0
+    assert main(args) == 0
+    assert out_file.read_text(encoding="utf-8").splitlines()[-2:] == ["state_changed=false", "sent=0"]
 
 
 def test_build_caption_and_main_cli_flags(tmp_path: Path, monkeypatch):
@@ -182,4 +346,3 @@ def test_build_caption_and_main_cli_flags(tmp_path: Path, monkeypatch):
     assert rc == 0
     assert img_path.exists()
     assert not state_file.exists()
-

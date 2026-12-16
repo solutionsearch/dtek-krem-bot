@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import functools
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -53,6 +54,7 @@ _FALLBACK_BOLD = (
 )
 
 
+@functools.lru_cache(maxsize=None)
 def _load_font(size: int, weight: int = 400) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     if _BUNDLED_FONT.exists():
         font = ImageFont.truetype(str(_BUNDLED_FONT), size=size)
@@ -140,13 +142,18 @@ def _draw_bolt_half(
     return tile.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
 
 
+@functools.lru_cache(maxsize=64)
 def _render_state_cell(
     width: int,
     height: int,
     left_state: str,
     right_state: str,
 ) -> Image.Image:
-    """Render an authentic DTEK/Yasno cell supporting full and 50/50 half-hour states."""
+    """Render an authentic DTEK/Yasno cell supporting full and 50/50 half-hour states.
+
+    Cached: a day has at most 9 distinct (left, right) combinations, and the returned tile
+    is only ever pasted (read), never drawn on.
+    """
     if left_state == "on" and right_state == "on":
         return Image.new("RGB", (width, height), _COLORS["white"])
 

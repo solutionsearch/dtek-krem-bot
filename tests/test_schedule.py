@@ -10,6 +10,7 @@ from dtek_bot.schedule import (
     API_DATA_URL,
     DEFAULT_DATA_URL,
     ScheduleError,
+    ScheduleNotReady,
     fetch_schedule_json,
     parse_snapshot,
 )
@@ -192,6 +193,66 @@ def test_fetch_schedule_json_falls_back_to_raw_on_api_error(monkeypatch):
     data = fetch_schedule_json()
     assert data == {"ok": True}
     assert seen_urls == [API_DATA_URL, DEFAULT_DATA_URL]
+
+
+@pytest.mark.parametrize(
+    "api_failure",
+    [TimeoutError("read timed out"), ConnectionResetError("reset"), b"<html>rate limited</html>"],
+)
+def test_fetch_falls_back_on_timeouts_and_garbage(monkeypatch, api_failure):
+    class FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=20):
+        if req.full_url == API_DATA_URL:
+            if isinstance(api_failure, Exception):
+                raise api_failure
+            return FakeResp(api_failure)
+        return FakeResp(b'{"fact": {}}')
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    assert fetch_schedule_json() == {"fact": {}}
+
+
+def test_missing_today_is_not_ready_and_bad_keys_are_skipped():
+    now = dt.datetime(2026, 12, 17, 0, 1, tzinfo=KYIV)
+    ts_yesterday = str(int(dt.datetime(2026, 12, 16, 0, 0, tzinfo=KYIV).timestamp()))
+    payload = {"fact": {"data": {ts_yesterday: {"GPV5.1": _sample_hours({})}, "oops": {}}}}
+    with pytest.raises(ScheduleNotReady):
+        parse_snapshot(payload, queue="GPV5.1", now=now)
+
+
+def test_incomplete_tomorrow_is_treated_as_unpublished():
+    now = dt.datetime(2026, 12, 16, 20, 0, tzinfo=KYIV)
+    ts_today = str(int(dt.datetime(2026, 12, 16, 0, 0, tzinfo=KYIV).timestamp()))
+    ts_tmrw = str(int(dt.datetime(2026, 12, 17, 0, 0, tzinfo=KYIV).timestamp()))
+    half_published = {str(h): "no" for h in range(1, 13)}  # hours 13..24 not there yet
+    payload = {
+        "lastUpdated": "2026-12-16T18:00:00Z",
+        "fact": {
+            "data": {
+                ts_today: {"GPV5.1": _sample_hours({"3": "no"})},
+                ts_tmrw: {"GPV5.1": half_published, "GPV1.1": _sample_hours({})},
+            }
+        },
+    }
+    snap = parse_snapshot(payload, queue="GPV5.1", now=now)
+    assert snap.tomorrow is None
+    assert snap.today.code == "...." + "XX" + "." * 42
+    assert snap.last_updated == "2026-12-16T18:00:00Z"
+    # a queue missing only from tomorrow is also "not published", not a crash
+    payload["fact"]["data"][ts_tmrw] = {"GPV1.1": _sample_hours({})}
+    assert parse_snapshot(payload, queue="GPV5.1", now=now).tomorrow is None
 
 
 
