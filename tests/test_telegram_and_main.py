@@ -134,6 +134,21 @@ def test_tomorrow_publication_and_attention_change_are_news(tmp_path: Path):
     assert len(rec.calls) == 3
 
 
+def test_banner_news_about_other_districts_is_not_sent(tmp_path: Path):
+    """Replays 17.12: a Bila Tserkva notice appeared at 07:16 and went away at 11:38."""
+    now = dt.datetime(2026, 12, 17, 7, 20, tzinfo=KYIV_TZ)
+    d17 = dt.date(2026, 12, 17)
+    base = "За наказом НЕК Укренерго 17.12 діють стабілізаційні відключення.\nВ частині Бучанського району застосовуються екстрені відключення."
+    bila = base.replace("\n", "\nЧерез аварію знеструмлено частково Білоцерківський район. Тут графіки не діють.\n")
+    ours = base + "\nЧерез аварію знеструмлено частину Бучанського району. Тут графіки не діють."
+    rec = _Recorder()
+    assert _run(tmp_path, _payload({d17: {}}, attention=base), rec, now=now).sent
+    assert _run(tmp_path, _payload({d17: {}}, attention=bila), rec, now=now).sent == []
+    assert _run(tmp_path, _payload({d17: {}}, attention=base), rec, now=now).sent == []
+    assert _run(tmp_path, _payload({d17: {}}, attention=ours), rec, now=now).sent
+    assert len(rec.calls) == 4  # 2 recipients x (initial card + Bucha notice)
+
+
 def test_failed_recipient_is_retried_alone_next_run(tmp_path: Path):
     payload = _sample_payload()
     chats = "111111111, 222222222"

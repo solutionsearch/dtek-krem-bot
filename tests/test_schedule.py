@@ -13,6 +13,7 @@ from dtek_bot.schedule import (
     ScheduleNotReady,
     fetch_schedule_json,
     parse_snapshot,
+    relevant_attention,
 )
 
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -256,3 +257,44 @@ def test_incomplete_tomorrow_is_treated_as_unpublished():
 
 
 
+
+
+_BASE_BANNER = "За наказом НЕК Укренерго 17.12 діють стабілізаційні відключення електроенергії."
+_BUCHA_LINE = "В частині Бучанського району застосовуються екстрені відключення."
+_BILA_LINE = "Через аварію в мережі знеструмлено частково Білоцерківський район. Тут графіки не діють."
+
+
+def test_relevant_attention_drops_other_districts_only():
+    # the real 17.12 09:21 banner: the Bila Tserkva notice goes, ours and the oblast-wide stay
+    real = "\n".join([_BASE_BANNER, _BILA_LINE, _BUCHA_LINE])
+    assert relevant_attention(real) == "\n".join([_BASE_BANNER, _BUCHA_LINE])
+
+    kept = [
+        "У Бучанському та Броварському районах діють графіки аварійних відключень.",
+        "Аварія в м. Буча, роботи триває.",
+        "По всій Київській області застосовуються ГАВ.",
+        "В Ірпінській громаді проводяться ремонтні роботи.",
+    ]
+    dropped = [
+        "Знеструмлено частину Фастівського району.",
+        "Аварія в м. Бровари, графіки не діють.",
+        "У Білій Церкві тривають роботи.",
+        "Відключення у Вишгородському та Обухівському районах.",
+        "Аварійні відключення у Борисполі.",
+    ]
+    for line in kept:
+        assert relevant_attention(line) == line, line
+    for line in dropped:
+        assert relevant_attention(line) == "", line
+
+
+def test_parse_snapshot_exposes_filtered_banner():
+    now = dt.datetime(2026, 12, 17, 9, 30, tzinfo=KYIV)
+    ts_today = str(int(dt.datetime(2026, 12, 17, 0, 0, tzinfo=KYIV).timestamp()))
+    payload = {
+        "attention": {"text": "\n".join([_BASE_BANNER, _BILA_LINE, _BUCHA_LINE])},
+        "fact": {"data": {ts_today: {"GPV5.1": _sample_hours({})}}},
+    }
+    snap = parse_snapshot(payload, queue="GPV5.1", now=now)
+    assert "Білоцерків" not in snap.attention_text
+    assert snap.attention_text.endswith(_BUCHA_LINE)

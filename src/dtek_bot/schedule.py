@@ -33,6 +33,16 @@ _HOUR_TO_SLOTS: dict[str, tuple[str, str]] = {
 # One character per half-hour slot: compact, human-readable day "code" kept in state.
 _SLOT_CODES = {"on": ".", "off": "X", "maybe": "?"}
 
+# Banner filter. Home: Бучанський район (Буча, Бучанського, Бучі...). Other: any "<X>ський район"
+# that is not ours, plus the other Kyiv Oblast raions' main towns, as stems that survive case
+# endings (Білій Церкві, Броварах, Обухові...). Kyiv/oblast-wide lines match neither and are kept.
+_HOME_AREA_RE = re.compile(r"\bбуч", re.IGNORECASE)
+_OTHER_AREA_RE = re.compile(
+    r"\b(?!бучан)\w+ськ\w*\s+район"
+    r"|\b(?:білоцерків|біл\w*\s+церкв|борисп|бровар|вишгород|обух[іо]в|фаст[іо]в|славутич)",
+    re.IGNORECASE,
+)
+
 # Anything urlopen/json can throw for a bad or unreachable source. URLError, HTTPError,
 # TimeoutError and ConnectionError are all OSError; JSONDecodeError/UnicodeDecodeError are ValueError.
 _FETCH_ERRORS = (OSError, http.client.HTTPException, ValueError)
@@ -71,6 +81,21 @@ class OutageSnapshot:
     tomorrow: DaySchedule | None
     fingerprint: str
     last_updated: str = ""
+
+
+def relevant_attention(text: str) -> str:
+    """Keep banner lines about Бучанський район or the whole oblast; drop other districts.
+
+    The unit is a line: DTEK writes one notice per line, and a notice's follow-up sentence
+    ("...Білоцерківський район. Тут графіки не діють.") must go with the district it names.
+    The result drives both change detection and what the card shows.
+    """
+    kept = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and (_HOME_AREA_RE.search(line) or not _OTHER_AREA_RE.search(line))
+    ]
+    return "\n".join(kept)
 
 
 def normalize_attention(text: str) -> str:
@@ -190,7 +215,8 @@ def parse_snapshot(
             print(f"warning: ignoring incomplete tomorrow schedule: {exc}", file=sys.stderr)
 
     attention_obj = payload.get("attention") or {}
-    attention_text = (attention_obj.get("text") or "").strip() if isinstance(attention_obj, dict) else ""
+    raw_attention = (attention_obj.get("text") or "") if isinstance(attention_obj, dict) else ""
+    attention_text = relevant_attention(str(raw_attention))
     update_text = str(fact.get("update") or "").strip()
 
     normalized_attention = normalize_attention(attention_text)
