@@ -13,18 +13,29 @@ from typing import Any, Callable
 
 from dtek_bot.render import render_schedule_card
 from dtek_bot.schedule import (
+    KYIV_TZ,
     OutageSnapshot,
     ScheduleNotReady,
-    fetch_schedule_json,
+    describe_changes,
+    fetch_snapshot,
     normalize_attention,
     parse_snapshot,
 )
-from dtek_bot.telegram_client import TelegramError, build_caption, parse_chat_ids, send_photo
+from dtek_bot.telegram_client import TelegramError, build_caption, parse_chat_ids, send_message, send_photo
 
 STATE_VERSION = 2
 
-# sender(token, chat_id, photo, caption) -> file_id | None; photo is a PNG path or a file_id.
-Sender = Callable[[str, str, "Path | str", str], "str | None"]
+# DTEK often edits tomorrow several times in a row: wait this long and send one card, not three.
+TOMORROW_HOLD = dt.timedelta(minutes=9)
+# A problem must last this long before the owner hears about it (single hiccups are normal).
+ALERT_AFTER = dt.timedelta(minutes=30)
+# The feed may stay untouched for hours when nothing changes, but not for this long.
+STALE_AFTER = dt.timedelta(hours=14)
+
+# sender(token, chat_id, photo, caption, silent=bool) -> file_id | None; photo: PNG path or file_id.
+Sender = Callable[..., "str | None"]
+# alerter(token, chat_id, text, silent=bool)
+Alerter = Callable[..., None]
 
 
 @dataclass
@@ -34,6 +45,7 @@ class RunResult:
     dropped: list[str] = field(default_factory=list)  # permanent: chat unusable, not retried
     state_changed: bool = False
     rendered: bool = False
+    problem: str = ""  # the feed could not be used at all this run
     note: str = ""
 
 
@@ -70,28 +82,77 @@ def _content(snapshot: OutageSnapshot) -> tuple[dict[str, str], str]:
     return days, attention
 
 
-def _has_new_info(snapshot: OutageSnapshot, state: dict[str, Any]) -> bool:
-    """True only for information nobody has been sent yet.
+def _find_news(snapshot: OutageSnapshot, state: dict[str, Any]) -> set[str]:
+    """Which parts hold information nobody has been sent yet; empty means nothing to send.
 
     Compared per calendar date, so at midnight "tomorrow" turning into "today" with the
-    same slots is not news, and tomorrow's row vanishing from the feed is not news either.
+    same slots is not news, and neither is tomorrow's row or the banner vanishing.
     """
-    days, attention = _content(snapshot)
-    seen_days = state.get("days") or {}
-    if any(seen_days.get(day) != code for day, code in days.items()):
-        return True
-    return state.get("attention") != attention
+    seen = state.get("days") or {}
+    news = set()
+    if seen.get(snapshot.today.date.isoformat()) != snapshot.today.code:
+        news.add("today")
+    if snapshot.tomorrow is not None:
+        old = seen.get(snapshot.tomorrow.date.isoformat())
+        if old is None:
+            news.add("tomorrow published")
+        elif old != snapshot.tomorrow.code:
+            news.add("tomorrow edited")
+    if snapshot.attention_text and state.get("attention") != _content(snapshot)[1]:
+        news.add("banner")
+    return news
+
+
+def _describe(snapshot: OutageSnapshot, seen_days: dict[str, str]) -> dict[dt.date, str]:
+    changes = {}
+    for day in (snapshot.today, snapshot.tomorrow):
+        old = seen_days.get(day.date.isoformat()) if day else None
+        if day and old and (text := describe_changes(old, day)):
+            changes[day.date] = text
+    return changes
+
+
+def _is_night(now: dt.datetime) -> bool:
+    """00:00-07:00 Kyiv: cards still arrive, but without a sound."""
+    return now.hour < 7
+
+
+def _parse_iso(value: object) -> dt.datetime | None:
+    try:
+        parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 
 
 def _is_older(candidate: str, reference: str) -> bool:
-    def parse(value: str) -> dt.datetime | None:
-        try:
-            return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except (ValueError, AttributeError):
-            return None
-
-    c, r = parse(candidate), parse(reference)
+    c, r = _parse_iso(candidate), _parse_iso(reference)
     return c is not None and r is not None and c < r
+
+
+def _is_outdated(snapshot: OutageSnapshot, state: dict[str, Any]) -> bool:
+    """True for a lagging copy: acting on it would re-send a schedule already replaced.
+
+    DTEK's own edit time decides, because it means the same in every source; `last_updated`
+    (when a source looked) is used only where that time is unknown.
+    """
+    sent = _parse_iso(state.get("revision"))
+    if sent and snapshot.revision:
+        return snapshot.revision < sent
+    return _is_older(snapshot.last_updated, state.get("last_updated") or "")
+
+
+def _track_health(health: dict[str, Any], problem: str, now: dt.datetime) -> tuple[dict[str, Any], str]:
+    """Follow an outage of the bot itself; returns the new health record and an alert to send."""
+    if not problem:
+        return {}, "✅ Бот графіків знову працює." if health.get("alerted") else ""
+    since = _parse_iso(health.get("since"))
+    if since is None:
+        return {"since": now.isoformat()}, ""
+    if health.get("alerted") or now - since < ALERT_AFTER:
+        return health, ""
+    text = f"⚠️ Бот графіків не працює з {since.astimezone(KYIV_TZ):%d.%m %H:%M}.\nПричина: {problem}"
+    return {**health, "alerted": True}, text[:1000]
 
 
 def _upgrade_state(raw: dict[str, Any], snapshot: OutageSnapshot) -> tuple[dict[str, Any], bool]:
@@ -103,6 +164,7 @@ def _upgrade_state(raw: dict[str, Any], snapshot: OutageSnapshot) -> tuple[dict[
     if raw.get("version") == STATE_VERSION:
         state = dict(raw)
         state["days"] = raw.get("days") if isinstance(raw.get("days"), dict) else {}
+        state["changes"] = raw.get("changes") if isinstance(raw.get("changes"), dict) else {}
         state["retry"] = [k for k in raw.get("retry") or [] if isinstance(k, str)]
         return state, False
     if isinstance(raw.get("fingerprint"), str) and raw["fingerprint"] == snapshot.fingerprint:
@@ -120,33 +182,103 @@ def run_once(
     queue: str,
     token: str,
     chat_ids_raw: str,
+    owner_chat_id: str = "",
     force_send: bool = False,
     dry_run: bool = False,
     fetcher: Callable[[], dict[str, Any]] | None = None,
     sender: Sender | None = None,
+    alerter: Alerter | None = None,
     now: dt.datetime | None = None,
 ) -> RunResult:
-    """Fetch the schedule, and send the card to whoever has not seen the latest information."""
-    payload = (fetcher or fetch_schedule_json)()
-    try:
-        snapshot = parse_snapshot(payload, queue=queue, now=now)
-    except ScheduleNotReady as exc:
-        return RunResult(note=f"{exc}; waiting for upstream")
+    """Fetch the schedule, send the card to whoever lacks the latest news, watch the bot's health.
 
-    if dry_run:
-        render_schedule_card(snapshot, image_path, now=now)
-        return RunResult(rendered=True, note="dry-run")
-
-    state, state_changed = _upgrade_state(_load_state(state_file), snapshot)
-
-    if not force_send and _is_older(snapshot.last_updated, state.get("last_updated") or ""):
-        # Raw-CDN fallback can lag the API by minutes; acting on it would re-send an old card.
-        return RunResult(note=f"stale feed copy {snapshot.last_updated}; skipped")
-
+    The owner (`owner_chat_id`, by default the first recipient) is told when the feed has been
+    unusable for ALERT_AFTER, and again when it recovers. Nobody else gets service messages.
+    """
+    now = (now or dt.datetime.now(KYIV_TZ)).astimezone(KYIV_TZ)
     token = token.strip()
     chat_ids = parse_chat_ids(chat_ids_raw)
-    new_info = force_send or _has_new_info(snapshot, state)
-    if new_info:
+    snapshot: OutageSnapshot | None = None
+    problem = fatal = ""
+    try:
+        if fetcher is not None:
+            snapshot = parse_snapshot(fetcher(), queue=queue, now=now)
+        else:
+            snapshot = fetch_snapshot(queue, now)
+        updated = _parse_iso(snapshot.last_updated)
+        if updated and now - updated > STALE_AFTER:
+            problem = f"джерело не оновлювалося з {updated.astimezone(KYIV_TZ):%d.%m %H:%M}"
+    except ScheduleNotReady as exc:
+        problem = str(exc)
+    except Exception as exc:  # noqa: BLE001 - reported to the owner, and the run turns red
+        if dry_run:
+            raise
+        problem = fatal = f"{type(exc).__name__}: {exc}"
+
+    if dry_run:
+        if snapshot is None:
+            return RunResult(note=problem)
+        render_schedule_card(snapshot, image_path)
+        return RunResult(rendered=True, note="dry-run")
+
+    state = _load_state(state_file)
+    old_health = state.pop("health", None) or {}
+    if snapshot is None:
+        result = RunResult(problem=fatal, note=f"{problem}; waiting for upstream")
+    else:
+        state, result = _deliver(
+            snapshot, state, image_path=image_path, token=token, chat_ids=chat_ids,
+            force_send=force_send, send_fn=sender or send_photo, now=now,
+        )
+
+    health, alert = _track_health(old_health, problem, now)
+    owner = owner_chat_id.strip() or (chat_ids[0] if chat_ids else "")
+    if alert and token and owner:
+        try:
+            (alerter or send_message)(token, owner, alert, silent=_is_night(now))
+        except Exception as exc:  # noqa: BLE001 - try again next run
+            _warn("Owner alert failed: " + str(exc).replace(owner, "[redacted]").replace(token, "[redacted]"))
+            health = old_health
+    if health != old_health:
+        result.state_changed = True
+    if result.state_changed:
+        _save_state(state_file, {**state, "health": health} if health else state)
+    return result
+
+
+def _deliver(
+    snapshot: OutageSnapshot,
+    raw_state: dict[str, Any],
+    *,
+    image_path: Path,
+    token: str,
+    chat_ids: list[str],
+    force_send: bool,
+    send_fn: Sender,
+    now: dt.datetime,
+) -> tuple[dict[str, Any], RunResult]:
+    """Decide who needs a card, send it, and return the state to save if it changed."""
+    state, state_changed = _upgrade_state(raw_state, snapshot)
+
+    if not force_send and _is_outdated(snapshot, state):
+        # Raw-CDN fallback can lag the API by minutes; acting on it would re-send an old card.
+        return state, RunResult(
+            state_changed=state_changed, note=f"older copy ({snapshot.update_text}, {snapshot.last_updated}); skipped"
+        )
+
+    news = _find_news(snapshot, state)
+    if news == {"tomorrow edited"} and not force_send:
+        held_since = _parse_iso(state.get("hold"))
+        if held_since is None:
+            state["hold"] = now.isoformat()
+            state_changed = True
+        if held_since is None or now - held_since < TOMORROW_HOLD:
+            news = set()
+    elif state.pop("hold", None):
+        state_changed = True  # sent along with other news below, or the edit was reverted
+
+    fresh = force_send or bool(news)
+    if fresh:
         targets = chat_ids
     else:
         pending = set(state["retry"])
@@ -156,54 +288,58 @@ def run_once(
             state_changed = True
 
     if not targets:
-        if new_info:
+        if fresh:
             raise RuntimeError("TG_CHAT_ID is empty")
-        if state_changed:
-            _save_state(state_file, state)
-        return RunResult(state_changed=state_changed, note="no changes")
+        note = "tomorrow edited; waiting for further edits" if state.get("hold") else "no changes"
+        return state, RunResult(state_changed=state_changed, note=note)
     if not token:
         raise RuntimeError("TG_BOT_TOKEN is empty")
 
-    render_schedule_card(snapshot, image_path, now=now)
-    caption = build_caption(snapshot)
-    send_fn = sender or send_photo
-    result = RunResult(rendered=True)
-    position = {chat_id: idx for idx, chat_id in enumerate(chat_ids, start=1)}
+    if fresh:
+        changes = _describe(snapshot, state["days"])
+        days, attention = _content(snapshot)
+        kept = {d: c for d, c in state["days"].items() if d >= snapshot.today.date.isoformat()}
+        state["days"] = {**kept, **days}
+        state["attention"] = attention
+        state["changes"] = {day.isoformat(): text for day, text in changes.items()}
+        state.pop("hold", None)
+    else:
+        # A late recipient gets the same explanation the others already received.
+        changes = {dt.date.fromisoformat(day): text for day, text in state.get("changes", {}).items()}
+
+    render_schedule_card(snapshot, image_path, changes)
+    caption = build_caption(snapshot, changes)
+    silent = _is_night(now)
+    result = RunResult(rendered=True, state_changed=True)
     retry: list[str] = []
     file_id: str | None = None  # after the first upload, others get Telegram's copy instantly
 
-    for chat_id in targets:
-        label = f"recipient #{position[chat_id]}"
+    for position, chat_id in enumerate(chat_ids, start=1):
+        if chat_id not in targets:
+            continue
+        label = f"recipient #{position}"
         try:
             try:
-                returned = send_fn(token, chat_id, file_id or image_path, caption)
+                returned = send_fn(token, chat_id, file_id or image_path, caption, silent=silent)
             except TelegramError as exc:
                 if file_id is None or exc.permanent or exc.retryable:
                     raise
-                returned = send_fn(token, chat_id, image_path, caption)  # file_id rejected: upload
+                returned = send_fn(token, chat_id, image_path, caption, silent=silent)  # file_id rejected
             file_id = file_id or returned
             result.sent.append(label)
         except Exception as exc:  # noqa: BLE001 - one bad chat must not block the others
-            safe_err = str(exc).replace(chat_id, "[redacted]")
-            if token:
-                safe_err = safe_err.replace(token, "[redacted]")
+            safe_err = str(exc).replace(chat_id, "[redacted]").replace(token, "[redacted]")
             if isinstance(exc, TelegramError) and exc.permanent:
                 result.dropped.append(f"{label}: {safe_err}")
             else:
                 result.failed.append(f"{label}: {safe_err}")
                 retry.append(_recipient_key(token, chat_id))
 
-    if new_info:
-        days, attention = _content(snapshot)
-        today_iso = snapshot.today.date.isoformat()
-        kept = {d: c for d, c in state["days"].items() if d >= today_iso}
-        state["days"] = {**kept, **days}
-        state["attention"] = attention
     state["retry"] = retry
     state["last_updated"] = snapshot.last_updated or state.get("last_updated") or ""
-    _save_state(state_file, state)
-    result.state_changed = True
-    return result
+    if snapshot.revision:
+        state["revision"] = snapshot.revision.isoformat()
+    return state, result
 
 
 def _write_github_output(**values: object) -> None:
@@ -230,10 +366,13 @@ def main(argv: list[str] | None = None) -> int:
         queue=queue,
         token=os.environ.get("TG_BOT_TOKEN", ""),
         chat_ids_raw=os.environ.get("TG_CHAT_ID", ""),
+        owner_chat_id=os.environ.get("TG_OWNER_CHAT_ID", ""),
         force_send=args.force_send,
         dry_run=args.dry_run,
     )
 
+    if result.problem:
+        _warn(f"Schedule feed unusable: {result.problem}")
     for line in result.dropped:
         _warn(f"Not delivered, chat unusable (re-add the bot or fix TG_CHAT_ID): {line}")
     for line in result.failed:
@@ -247,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"No schedule changes for {queue}; skipped send{detail}")
 
     _write_github_output(state_changed=result.state_changed, sent=len(result.sent))
-    return 1 if result.failed else 0
+    return 1 if result.failed or result.problem else 0
 
 
 if __name__ == "__main__":

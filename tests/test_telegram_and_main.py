@@ -21,12 +21,13 @@ def _hours(overrides: dict[str, str] | None = None) -> dict[str, str]:
     return hours
 
 
-def _payload(days: dict[dt.date, dict[str, str]], *, attention: str = "", last_updated: str = ""):
+def _payload(days: dict[dt.date, dict[str, str]], *, attention: str = "", last_updated: str = "",
+             update: str = "25.11.2026 10:35"):
     return {
         "lastUpdated": last_updated,
         "attention": {"text": attention},
         "fact": {
-            "update": "25.11.2026 10:35",
+            "update": update,
             "data": {_ts(day): {"GPV5.1": _hours(hours)} for day, hours in days.items()},
         },
     }
@@ -42,11 +43,15 @@ class _Recorder:
 
     def __init__(self, fail: dict[str, Exception] | None = None, file_id: str | None = None):
         self.calls: list[tuple[str, object]] = []
+        self.captions: list[str] = []
+        self.silent: list[bool] = []
         self.fail = fail or {}
         self.file_id = file_id
 
-    def __call__(self, tok, chat_id, photo, caption):
+    def __call__(self, tok, chat_id, photo, caption, silent=False):
         self.calls.append((chat_id, photo))
+        self.captions.append(caption)
+        self.silent.append(silent)
         if chat_id in self.fail:
             raise self.fail[chat_id]
         return self.file_id if isinstance(photo, Path) else None
@@ -185,12 +190,12 @@ def test_permanently_broken_chat_is_dropped_not_retried(tmp_path: Path):
 def test_stale_fallback_copy_never_resends_old_schedule(tmp_path: Path):
     now = dt.datetime(2026, 12, 7, 14, 20, tzinfo=KYIV_TZ)
     d7 = dt.date(2026, 12, 7)
-    fresh = _payload({d7: {"15": "no"}}, last_updated="2026-12-07T12:12:24Z")
-    stale = _payload({d7: {"17": "no"}}, last_updated="2026-12-07T12:01:43Z")
+    fresh = _payload({d7: {"15": "no"}}, last_updated="2026-12-07T12:12:24Z", update="07.12.2026 14:10")
+    stale = _payload({d7: {"17": "no"}}, last_updated="2026-12-07T12:01:43Z", update="07.12.2026 13:50")
     rec = _Recorder()
     assert _run(tmp_path, fresh, rec, now=now).sent
     result = _run(tmp_path, stale, rec, now=now)
-    assert result.sent == [] and "stale" in result.note
+    assert result.sent == [] and "older copy" in result.note
     assert len(rec.calls) == 2  # only the fresh send
 
 
@@ -219,7 +224,7 @@ def test_first_upload_file_id_is_reused_for_other_chats(tmp_path: Path):
 def test_rejected_file_id_falls_back_to_upload(tmp_path: Path):
     calls = []
 
-    def sender(tok, chat_id, photo, caption):
+    def sender(tok, chat_id, photo, caption, silent=False):
         calls.append((chat_id, "file_id" if isinstance(photo, str) else "upload"))
         if isinstance(photo, str):
             raise TelegramError("Telegram API HTTP 400: wrong file identifier")
@@ -235,7 +240,8 @@ def test_missing_today_after_midnight_waits_quietly(tmp_path: Path):
     rec = _Recorder()
     result = _run(tmp_path, payload, rec, now=dt.datetime(2026, 12, 17, 0, 1, tzinfo=KYIV_TZ))
     assert result.sent == [] and "waiting for upstream" in result.note
-    assert not (tmp_path / "state.json").exists()
+    assert result.problem == ""  # not an error: DTEK is just late
+    assert "days" not in json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
 
 
 def test_send_photo_redacts_and_does_not_retry_blocked_chat(tmp_path: Path):
@@ -323,7 +329,9 @@ def test_main_exit_code_and_github_output_on_partial_failure(tmp_path: Path, mon
     monkeypatch.setenv("TG_BOT_TOKEN", "tok")
     monkeypatch.setenv("TG_CHAT_ID", "1,2")
     monkeypatch.delenv("DTEK_QUEUE", raising=False)
-    monkeypatch.setattr("dtek_bot.main.fetch_schedule_json", _sample_payload)
+    monkeypatch.setattr(
+        "dtek_bot.main.fetch_snapshot", lambda queue, now: parse_snapshot(_sample_payload(), queue, now)
+    )
     monkeypatch.setattr("dtek_bot.main.send_photo", _Recorder(fail={"2": RuntimeError("timeout")}))
     args = ["--state-file", str(tmp_path / "s.json"), "--image-path", str(tmp_path / "c.png")]
 
@@ -345,7 +353,9 @@ def test_build_caption_and_main_cli_flags(tmp_path: Path, monkeypatch):
     assert "Сьогодні" in caption
     assert "Завтра: ще не опубліковано" in caption
 
-    monkeypatch.setattr("dtek_bot.main.fetch_schedule_json", _sample_payload)
+    monkeypatch.setattr(
+        "dtek_bot.main.fetch_snapshot", lambda queue, now: parse_snapshot(_sample_payload(), queue, now)
+    )
     monkeypatch.setenv("DTEK_QUEUE", "")
     img_path = tmp_path / "cli.png"
     state_file = tmp_path / "cli_state.json"
@@ -361,3 +371,100 @@ def test_build_caption_and_main_cli_flags(tmp_path: Path, monkeypatch):
     assert rc == 0
     assert img_path.exists()
     assert not state_file.exists()
+
+
+NIGHT = dt.datetime(2026, 12, 19, 5, 16, tzinfo=KYIV_TZ)
+EVENING = dt.datetime(2026, 12, 19, 21, 45, tzinfo=KYIV_TZ)
+D19, D20 = dt.date(2026, 12, 19), dt.date(2026, 12, 20)
+
+
+def test_change_is_explained_and_night_is_silent(tmp_path: Path):
+    rec = _Recorder()
+    _run(tmp_path, _payload({D19: {"17": "no", "18": "no"}}), rec, now=NIGHT, chats="1")
+    _run(tmp_path, _payload({D19: {"18": "no", "20": "no"}}), rec, now=NIGHT.replace(hour=23, minute=59), chats="1")
+    assert rec.silent == [True, False]  # 05:16 silent, 23:59 still with sound
+    assert "⚡" not in rec.captions[0]
+    assert rec.captions[1].startswith("⚡ Сьогодні: додали відключення 19:00–20:00; скасували відключення 16:00–17:00")
+
+
+def test_burst_of_tomorrow_edits_becomes_one_card(tmp_path: Path):
+    """Replays 19.12: tomorrow was edited at 21:45, 21:51 and 21:55, three cards in 10 minutes."""
+    rec = _Recorder()
+
+    def step(minutes, tomorrow, today=None):
+        rec.calls.clear()
+        _run(tmp_path, _payload({D19: today or {}, D20: tomorrow}), rec,
+             now=EVENING + dt.timedelta(minutes=minutes), chats="1")
+        return len(rec.calls)
+
+    assert step(-60, {"3": "no"}) == 1  # published: at once
+    assert step(0, {"4": "no"}) == 0
+    assert step(6, {"5": "no"}) == 0
+    assert step(10, {"6": "no"}) == 1
+    assert "05:00–06:00" in rec.captions[-1]
+    assert step(15, {"6": "no"}) == 0
+    assert step(20, {"7": "no"}) == 0
+    assert step(25, {"7": "no"}, today={"24": "no"}) == 1  # today's edit never waits
+
+
+def test_reverted_tomorrow_edit_sends_nothing(tmp_path: Path):
+    rec = _Recorder()
+    for minutes, hour in ((-60, "3"), (0, "4"), (5, "3"), (30, "3")):
+        _run(tmp_path, _payload({D19: {}, D20: {hour: "no"}}), rec, now=EVENING + dt.timedelta(minutes=minutes), chats="1")
+    assert len(rec.calls) == 1
+    assert "hold" not in json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+
+
+def test_late_recipient_gets_the_same_explanation(tmp_path: Path):
+    _run(tmp_path, _payload({D19: {}}), _Recorder(), now=EVENING, chats="111111111,222222222")
+    changed = _payload({D19: {"24": "no"}})
+    flaky = _Recorder(fail={"222222222": RuntimeError("502")})
+    _run(tmp_path, changed, flaky, now=EVENING, chats="111111111,222222222")
+    late = _Recorder()
+    _run(tmp_path, changed, late, now=EVENING, chats="111111111,222222222")
+    assert late.captions == [flaky.captions[0]] and "⚡" in late.captions[0]
+
+
+def test_owner_alone_hears_about_a_lasting_failure_and_recovery(tmp_path: Path):
+    alerts, rec = [], _Recorder()
+
+    def broken():
+        raise OSError("HTTP Error 404: Not Found")
+
+    def step(minutes, fetcher):
+        return run_once(
+            state_file=tmp_path / "state.json", image_path=tmp_path / "c.png", queue="GPV5.1", token="tok",
+            chat_ids_raw="1,2,3", fetcher=fetcher, sender=rec, now=EVENING + dt.timedelta(minutes=minutes),
+            alerter=lambda tok, chat, text, silent=False: alerts.append((chat, text)),
+        )
+
+    good = lambda: _payload({D19: {}})  # noqa: E731
+    assert step(0, good).sent and alerts == []
+    assert "404" in step(5, broken).problem
+    step(20, broken)
+    assert alerts == []
+    step(35, broken)
+    step(40, broken)
+    assert len(alerts) == 1 and alerts[0][0] == "1" and "404" in alerts[0][1]
+    assert step(45, good).sent == []  # schedule state survived the outage: no duplicate card
+    assert len(alerts) == 2 and "знову працює" in alerts[1][1]
+    assert len(rec.calls) == 3
+
+
+def test_frozen_feed_alerts_but_still_delivers(tmp_path: Path):
+    alerts, rec = [], _Recorder()
+    payload = _payload({D19: {}}, last_updated="2026-12-19T03:00:00Z")
+    for minutes in (0, 31):
+        result = _run(tmp_path, payload, rec, now=EVENING + dt.timedelta(minutes=minutes), chats="1",
+                      alerter=lambda tok, chat, text, silent=False: alerts.append(text))
+        assert result.problem == ""
+    assert len(rec.calls) == 1
+    assert len(alerts) == 1 and "не оновлювалося" in alerts[0]
+
+
+def test_vanished_banner_is_not_news(tmp_path: Path):
+    rec = _Recorder()
+    _run(tmp_path, _payload({D19: {}}, attention="Діють екстрені відключення."), rec, now=EVENING, chats="1")
+    site = "Ми проводимо технічні роботи, деякі сервіси тимчасово недоступні. Повідомляйте про відсутність світла в чат-боті Viber або Telegram"
+    _run(tmp_path, _payload({D19: {}}, attention=site), rec, now=EVENING, chats="1")
+    assert len(rec.calls) == 1

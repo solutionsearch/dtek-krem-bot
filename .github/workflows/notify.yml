@@ -1,8 +1,7 @@
 name: DTEK Kyiv Oblast Schedule Notifier
 
 on:
-  schedule:
-    - cron: "*/5 * * * *"
+  # Started every 5 min by cron-job.org; watchdog.yml is the backup (see there why no schedule here).
   workflow_dispatch:
     inputs:
       force_send:
@@ -49,6 +48,7 @@ jobs:
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_OWNER_CHAT_ID: ${{ secrets.TG_OWNER_CHAT_ID }}
           DTEK_QUEUE: ${{ vars.DTEK_QUEUE || 'GPV5.1' }}
           FORCE_SEND: ${{ inputs.force_send || false }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

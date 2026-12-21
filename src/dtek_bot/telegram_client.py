@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import http.client
 import json
 import time
@@ -7,7 +8,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from dtek_bot.schedule import DaySchedule, OutageSnapshot
 
@@ -64,9 +65,14 @@ def _format_day_caption(label: str, day: DaySchedule | None) -> str:
     return f"{label} ({day.date:%d.%m}): {summary}"
 
 
-def build_caption(snapshot: OutageSnapshot) -> str:
-    """Build a concise Ukrainian photo caption summarizing Today and Tomorrow."""
-    lines = [
+def build_caption(snapshot: OutageSnapshot, changes: Mapping[dt.date, str] | None = None) -> str:
+    """Build a concise Ukrainian photo caption: what changed first, then Today and Tomorrow."""
+    changes = changes or {}
+    lines = []
+    for label, day in (("Сьогодні", snapshot.today), ("Завтра", snapshot.tomorrow)):
+        if day is not None and changes.get(day.date):
+            lines.append(f"⚡ {label}: {changes[day.date]}")
+    lines += [
         _format_day_caption("Сьогодні", snapshot.today),
         _format_day_caption("Завтра", snapshot.tomorrow),
     ]
@@ -141,6 +147,35 @@ def _post_once(req: urllib.request.Request, open_fn: Callable[..., Any], secrets
         raise TelegramError(f"Telegram returned invalid JSON: {exc}", retryable=True) from None
 
 
+def _call_api(
+    token: str,
+    chat_id: str,
+    method: str,
+    body: bytes,
+    content_type: str,
+    opener: Callable[..., Any] | None,
+    attempts: int,
+    sleep: Callable[[float], None],
+) -> dict[str, Any]:
+    """POST to the Bot API. 429 honours `retry_after`; network errors and 5xx are retried."""
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    attempt = 1
+    while True:
+        req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": content_type})
+        try:
+            data = _post_once(req, opener or urllib.request.urlopen, (token, chat_id))
+            break
+        except TelegramError as exc:
+            if exc.permanent or not exc.retryable or attempt >= attempts:
+                raise
+            sleep(min(exc.retry_after or 2.0 * attempt, _MAX_RETRY_AFTER))
+            attempt += 1
+    if not isinstance(data, dict) or not data.get("ok"):
+        safe = json.dumps(data, ensure_ascii=False).replace(chat_id, "[redacted]")
+        raise TelegramError(f"Telegram API returned error: {safe}")
+    return data
+
+
 def send_photo(
     token: str,
     chat_id: str,
@@ -148,46 +183,43 @@ def send_photo(
     caption: str,
     opener: Callable[..., Any] | None = None,
     *,
+    silent: bool = False,
     attempts: int = 3,
     sleep: Callable[[float], None] = time.sleep,
 ) -> str | None:
     """Send a schedule card via sendPhoto and return Telegram's file_id for reuse.
 
     `photo` is either a PNG path (uploaded as multipart) or a file_id from an earlier send,
-    which Telegram re-delivers instantly without another upload. Rate limits (429) honour
-    `retry_after`; network errors and 5xx are retried with a short pause.
+    which Telegram re-delivers without another upload. `silent` delivers without a sound.
     """
-    url = f"https://api.telegram.org/bot{token}/sendPhoto"
     if isinstance(photo, Path):
+        fields = {"chat_id": chat_id, "caption": caption}
+        if silent:
+            fields["disable_notification"] = "true"
         body, content_type = _encode_multipart(
-            fields={"chat_id": chat_id, "caption": caption},
-            file_field="photo",
-            filename=photo.name,
-            file_bytes=photo.read_bytes(),
+            fields=fields, file_field="photo", filename=photo.name, file_bytes=photo.read_bytes()
         )
     else:
-        body = json.dumps({"chat_id": chat_id, "photo": photo, "caption": caption}).encode("utf-8")
-        content_type = "application/json"
+        payload: dict[str, Any] = {"chat_id": chat_id, "photo": photo, "caption": caption}
+        if silent:
+            payload["disable_notification"] = True
+        body, content_type = json.dumps(payload).encode("utf-8"), "application/json"
 
-    open_fn = opener or urllib.request.urlopen
-    last_error: TelegramError | None = None
-    for attempt in range(1, max(1, attempts) + 1):
-        req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": content_type})
-        try:
-            data = _post_once(req, open_fn, (token, chat_id))
-        except TelegramError as exc:
-            last_error = exc
-            if exc.permanent or not exc.retryable or attempt >= attempts:
-                raise
-            sleep(min(exc.retry_after or 2.0 * attempt, _MAX_RETRY_AFTER))
-            continue
+    data = _call_api(token, chat_id, "sendPhoto", body, content_type, opener, attempts, sleep)
+    sizes = (data.get("result") or {}).get("photo") or []
+    return sizes[-1].get("file_id") if sizes and isinstance(sizes[-1], dict) else None
 
-        if not isinstance(data, dict) or not data.get("ok"):
-            safe = json.dumps(data, ensure_ascii=False).replace(chat_id, "[redacted]")
-            raise TelegramError(f"Telegram API returned error: {safe}")
-        sizes = (data.get("result") or {}).get("photo") or []
-        if sizes and isinstance(sizes[-1], dict):
-            return sizes[-1].get("file_id")
-        return None
 
-    raise last_error or TelegramError("Telegram send failed")
+def send_message(
+    token: str,
+    chat_id: str,
+    text: str,
+    opener: Callable[..., Any] | None = None,
+    *,
+    silent: bool = False,
+    attempts: int = 3,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Send plain text (used for service alerts to the bot's owner)."""
+    body = json.dumps({"chat_id": chat_id, "text": text, "disable_notification": silent}).encode("utf-8")
+    _call_api(token, chat_id, "sendMessage", body, "application/json", opener, attempts, sleep)

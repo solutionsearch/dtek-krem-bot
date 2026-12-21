@@ -1,0 +1,55 @@
+name: Watchdog
+
+# Backup for cron-job.org. The bot itself cannot notice that nobody starts it (expired token,
+# cron-job.org down), so this separate schedule checks when it was last started from outside,
+# tells the owner, and starts the bot itself.
+#
+# It is a separate file on purpose: GitHub disables workflows that have a `schedule` after 60
+# days without repository activity. notify.yml has no schedule, so it is never switched off.
+
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that the bot is being started and is not crashing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_OWNER_CHAT_ID: ${{ secrets.TG_OWNER_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          runs=$(gh api "repos/$GH_REPO/actions/workflows/notify.yml/runs?per_page=100")
+          # Runs started by this watchdog do not count as "started from outside".
+          age=$(jq '[.workflow_runs[] | select(.actor.login != "github-actions[bot]") | .created_at | fromdate]
+                    | if length > 0 then ((now - max) / 60 | floor) else 99999 end' <<<"$runs")
+          bad=$(jq '[.workflow_runs[] | select(.status == "completed")][0:6]
+                    | length == 6 and all(.conclusion != "success")' <<<"$runs")
+          echo "last external start: $age min ago; last 6 runs all failed: $bad"
+
+          text=""
+          if [ "$age" -gt 40 ]; then
+            text="⚠️ Бота графіків ніхто не запускає вже $age хв. Перевір cron-job.org і термін дії токена GitHub (dtek-cron)."
+            gh workflow run notify.yml --ref main || echo "::warning::could not start the bot"
+          elif [ "$bad" = "true" ]; then
+            text="⚠️ Останні 6 запусків бота графіків завершилися помилкою: https://github.com/$GH_REPO/actions"
+          fi
+          if [ -n "$text" ]; then
+            owner="${TG_OWNER_CHAT_ID:-${TG_CHAT_ID%%,*}}"
+            silent=false
+            if [ "$(TZ=Europe/Kyiv date +%-H)" -lt 7 ]; then silent=true; fi
+            curl -sS --fail --max-time 20 -o /dev/null \
+              "https://api.telegram.org/bot$TG_BOT_TOKEN/sendMessage" \
+              --data-urlencode "chat_id=${owner// /}" --data-urlencode "text=$text" \
+              --data-urlencode "disable_notification=$silent"
+          fi

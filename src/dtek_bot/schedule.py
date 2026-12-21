@@ -8,17 +8,23 @@ import os
 import re
 import sys
 import urllib.request
-from dataclasses import dataclass
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
-DEFAULT_DATA_URL = (
-    "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json"
+_LONG_AGO = dt.datetime(2000, 1, 1, tzinfo=KYIV_TZ)
+# Independent projects that each read DTEK's own page and publish the same JSON format.
+# (name, repository, branch, file). Order matters only between equally fresh copies.
+SOURCES: tuple[tuple[str, str, str, str], ...] = (
+    ("uapowerguardkit", "uapowerguardkit/outage-data-ua", "main", "data/kyiv-region.json"),
+    ("osinniy", "osinniy/outage-data-ua-clean", "main", "data/kyiv-region.json"),
+    ("s-deer", "s-deer/outage-data", "main", "data/kyiv-region.json"),
 )
-API_DATA_URL = (
-    "https://api.github.com/repos/uapowerguardkit/outage-data-ua/contents/data/kyiv-region.json"
-)
+
+# Some source normally looks at DTEK every few minutes; this long without a look is trouble.
+BACKUP_AFTER = dt.timedelta(hours=2)
 
 _HOUR_TO_SLOTS: dict[str, tuple[str, str]] = {
     "yes": ("on", "on"),
@@ -42,6 +48,10 @@ _OTHER_AREA_RE = re.compile(
     r"|\b(?:білоцерків|біл\w*\s+церкв|борисп|бровар|вишгород|обух[іо]в|фаст[іо]в|славутич)",
     re.IGNORECASE,
 )
+
+# Site housekeeping ("технічні роботи", "повідомляйте в чат-боті") says nothing about outages.
+_SITE_NOTICE_RE = re.compile(r"технічн\w+\s+робот|чат-?бот|сервіс", re.IGNORECASE)
+_OUTAGE_RE = re.compile(r"відключен|знеструмлен|графік", re.IGNORECASE)
 
 # Anything urlopen/json can throw for a bad or unreachable source. URLError, HTTPError,
 # TimeoutError and ConnectionError are all OSError; JSONDecodeError/UnicodeDecodeError are ValueError.
@@ -82,9 +92,19 @@ class OutageSnapshot:
     fingerprint: str
     last_updated: str = ""
 
+    @property
+    def revision(self) -> dt.datetime | None:
+        """When DTEK itself last edited the schedule; comparable between sources."""
+        try:
+            return dt.datetime.strptime(self.update_text, "%d.%m.%Y %H:%M").replace(tzinfo=KYIV_TZ)
+        except ValueError:
+            return None
+
 
 def relevant_attention(text: str) -> str:
-    """Keep banner lines about Бучанський район or the whole oblast; drop other districts.
+    """Keep banner lines about Бучанський район or the whole oblast.
+
+    Dropped: lines about other districts, and website notices that mention no outages.
 
     The unit is a line: DTEK writes one notice per line, and a notice's follow-up sentence
     ("...Білоцерківський район. Тут графіки не діють.") must go with the district it names.
@@ -93,7 +113,9 @@ def relevant_attention(text: str) -> str:
     kept = [
         line.strip()
         for line in text.splitlines()
-        if line.strip() and (_HOME_AREA_RE.search(line) or not _OTHER_AREA_RE.search(line))
+        if line.strip()
+        and (_HOME_AREA_RE.search(line) or not _OTHER_AREA_RE.search(line))
+        and (_OUTAGE_RE.search(line) or not _SITE_NOTICE_RE.search(line))
     ]
     return "\n".join(kept)
 
@@ -112,27 +134,73 @@ def _fetch_json(url: str, headers: dict[str, str], timeout: int) -> dict[str, An
     return data
 
 
-def fetch_schedule_json(url: str | None = None, timeout: int = 20) -> dict[str, Any]:
-    """Fetch and decode the Kyiv Oblast outage JSON feed (preferring fresh GitHub API)."""
+def fetch_source_json(repo: str, branch: str, path: str, timeout: int = 20) -> dict[str, Any]:
+    """Fetch one feed: fresh through the GitHub API, else the CDN copy (up to 5 min old)."""
     base_headers = {"User-Agent": "dtek-krem-notifier/1.0"}
-    if url is not None:
-        return _fetch_json(url, base_headers, timeout)
-
     api_headers = {**base_headers, "Accept": "application/vnd.github.raw+json"}
     gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
     if gh_token:
         api_headers["Authorization"] = f"Bearer {gh_token}"
-
     try:
-        return _fetch_json(API_DATA_URL, api_headers, timeout)
+        return _fetch_json(f"https://api.github.com/repos/{repo}/contents/{path}?ref={branch}", api_headers, timeout)
     except _FETCH_ERRORS as exc:
-        # raw.githubusercontent.com is CDN-cached for up to 5 min, so it is only a fallback;
-        # main.run_once refuses data older than what was already sent.
-        print(
-            f"warning: GitHub API fetch failed ({exc.__class__.__name__}: {exc}); using raw CDN copy",
-            file=sys.stderr,
-        )
-        return _fetch_json(DEFAULT_DATA_URL, base_headers, timeout)
+        print(f"warning: {repo}: GitHub API failed ({exc.__class__.__name__}: {exc}); using raw copy", file=sys.stderr)
+        return _fetch_json(f"https://raw.githubusercontent.com/{repo}/{branch}/{path}", base_headers, timeout)
+
+
+def _parse_time(value: str) -> dt.datetime | None:
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+
+
+def fetch_snapshot(queue: str, now: dt.datetime) -> OutageSnapshot:
+    """Read every source at once and return the one with DTEK's newest revision.
+
+    One dead, late or malformed source costs nothing while another works. If nobody has managed
+    to read DTEK for BACKUP_AFTER, the Telegram channel is asked too. Raises only when
+    none is usable: ScheduleNotReady if at least one is alive but has no data for today yet.
+    """
+
+    def load(source: tuple[str, str, str, str]) -> OutageSnapshot | Exception:
+        name, repo, branch, path = source
+        try:
+            return parse_snapshot(fetch_source_json(repo, branch, path), queue=queue, now=now)
+        except (ScheduleError, *_FETCH_ERRORS) as exc:
+            print(f"warning: source {name} unusable: {exc.__class__.__name__}: {exc}", file=sys.stderr)
+            return exc
+
+    with ThreadPoolExecutor(len(SOURCES)) as pool:
+        results = list(pool.map(load, SOURCES))
+    usable = [r for r in results if isinstance(r, OutageSnapshot)]
+    looked = max((t for r in usable if (t := _parse_time(r.last_updated))), default=_LONG_AGO)
+    if now - looked > BACKUP_AFTER:
+        from dtek_bot.telegram_source import fetch_telegram_snapshot  # it imports this module
+
+        try:
+            backup = fetch_telegram_snapshot(queue, now)
+            posted = _parse_time(backup.last_updated)
+            if posted and posted > looked:  # else the feeds looked later and know better
+                print("warning: feeds are silent; using the Telegram channel", file=sys.stderr)
+                return backup
+        except (ScheduleError, *_FETCH_ERRORS) as exc:
+            print(f"warning: Telegram backup unusable: {exc.__class__.__name__}: {exc}", file=sys.stderr)
+            results.append(exc)
+    if not usable:
+        not_ready = next((r for r in results if isinstance(r, ScheduleNotReady)), None)
+        names = [source[0] for source in SOURCES] + ["telegram"]
+        raise not_ready or ScheduleError("; ".join(f"{n}: {r}" for n, r in zip(names, results)))
+
+    def freshness(snapshot: OutageSnapshot) -> dt.datetime:
+        revision = snapshot.revision
+        # A date from the future is a broken source, not a fresh one.
+        return revision if revision and revision <= now + dt.timedelta(hours=1) else _LONG_AGO
+
+    best = max(usable, key=freshness)  # max() keeps the first of equals: SOURCES order
+    # "When did anybody last manage to read DTEK" is what the stale-feed alert needs.
+    return replace(best, last_updated=max((s.last_updated for s in usable), default=""))
 
 
 def _format_slot_time(slot_index: int) -> str:
@@ -156,6 +224,29 @@ def _merge_outages(slots: tuple[str, ...]) -> tuple[tuple[str, str, str], ...]:
     return tuple(intervals)
 
 
+def describe_changes(old_code: str, day: DaySchedule) -> str:
+    """Say in words how a day differs from the version sent before ('' if it does not)."""
+
+    def intervals(match: Callable[[str, str], bool]) -> str:
+        flags = tuple("off" if match(o, n) else "on" for o, n in zip(old_code, day.code))
+        return ", ".join(f"{start}–{end}" for start, end, _ in _merge_outages(flags))
+
+    if len(old_code) != len(day.code):
+        return ""
+    parts = []
+    if added := intervals(lambda o, n: n == "X" and o != "X"):
+        parts.append(f"додали відключення {added}")
+    if removed := intervals(lambda o, n: n == "." and o != "."):
+        parts.append(f"скасували відключення {removed}")
+    if maybe := intervals(lambda o, n: n == "?" and o != "?"):
+        parts.append(f"можливе відключення {maybe}")
+    return "; ".join(parts)
+
+
+def make_day(day_date: dt.date, slots: tuple[str, ...]) -> DaySchedule:
+    return DaySchedule(date=day_date, slots=slots, outages=_merge_outages(slots))
+
+
 def _build_day_schedule(day_date: dt.date, queue_hours: dict[str, Any]) -> DaySchedule:
     slots: list[str] = []
     for hour in range(1, 25):
@@ -164,8 +255,44 @@ def _build_day_schedule(day_date: dt.date, queue_hours: dict[str, Any]) -> DaySc
         if pair is None:
             raise ScheduleError(f"Unknown or missing state {raw_state!r} for hour {hour} on {day_date}")
         slots.extend(pair)
-    slot_tuple = tuple(slots)
-    return DaySchedule(date=day_date, slots=slot_tuple, outages=_merge_outages(slot_tuple))
+    return make_day(day_date, tuple(slots))
+
+
+def make_snapshot(
+    *,
+    queue: str,
+    today: DaySchedule,
+    tomorrow: DaySchedule | None,
+    update_text: str,
+    last_updated: str,
+    attention_text: str = "",
+) -> OutageSnapshot:
+    normalized_attention = normalize_attention(attention_text)
+    fp_body = json.dumps(
+        {
+            "queue": queue,
+            "today": [today.date.isoformat(), list(today.slots)],
+            "tomorrow": (
+                [tomorrow.date.isoformat(), list(tomorrow.slots)]
+                if tomorrow
+                else None
+            ),
+            "attention": normalized_attention,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    fingerprint = hashlib.sha256(fp_body.encode("utf-8")).hexdigest()
+
+    return OutageSnapshot(
+        queue=queue,
+        update_text=update_text,
+        attention_text=attention_text,
+        today=today,
+        tomorrow=tomorrow,
+        fingerprint=fingerprint,
+        last_updated=last_updated,
+    )
 
 
 def parse_snapshot(
@@ -219,29 +346,11 @@ def parse_snapshot(
     attention_text = relevant_attention(str(raw_attention))
     update_text = str(fact.get("update") or "").strip()
 
-    normalized_attention = normalize_attention(attention_text)
-    fp_body = json.dumps(
-        {
-            "queue": queue,
-            "today": [today_schedule.date.isoformat(), list(today_schedule.slots)],
-            "tomorrow": (
-                [tomorrow_schedule.date.isoformat(), list(tomorrow_schedule.slots)]
-                if tomorrow_schedule
-                else None
-            ),
-            "attention": normalized_attention,
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-    )
-    fingerprint = hashlib.sha256(fp_body.encode("utf-8")).hexdigest()
-
-    return OutageSnapshot(
+    return make_snapshot(
         queue=queue,
-        update_text=update_text,
-        attention_text=attention_text,
         today=today_schedule,
         tomorrow=tomorrow_schedule,
-        fingerprint=fingerprint,
+        attention_text=attention_text,
+        update_text=update_text,
         last_updated=str(payload.get("lastUpdated") or "").strip(),
     )

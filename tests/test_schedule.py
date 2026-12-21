@@ -7,16 +7,19 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from dtek_bot.schedule import (
-    API_DATA_URL,
-    DEFAULT_DATA_URL,
+    SOURCES,
     ScheduleError,
     ScheduleNotReady,
-    fetch_schedule_json,
+    fetch_snapshot,
+    fetch_source_json,
     parse_snapshot,
     relevant_attention,
 )
 
 KYIV = ZoneInfo("Europe/Kyiv")
+REPO = "uapowerguardkit/outage-data-ua"
+API_URL = f"https://api.github.com/repos/{REPO}/contents/data/kyiv-region.json?ref=main"
+RAW_URL = f"https://raw.githubusercontent.com/{REPO}/main/data/kyiv-region.json"
 
 
 def _sample_hours(overrides: dict[str, str]) -> dict[str, str]:
@@ -162,13 +165,10 @@ def test_fingerprint_ignores_date_only_change_in_attention():
 
 
 def test_default_data_url_points_to_uapowerguardkit():
-    assert (
-        DEFAULT_DATA_URL
-        == "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json"
-    )
+    assert SOURCES[0][1:] == (REPO, "main", "data/kyiv-region.json")
 
 
-def test_fetch_schedule_json_falls_back_to_raw_on_api_error(monkeypatch):
+def test_fetch_source_json_falls_back_to_raw_on_api_error(monkeypatch):
     seen_urls = []
 
     class FakeResp:
@@ -186,14 +186,14 @@ def test_fetch_schedule_json_falls_back_to_raw_on_api_error(monkeypatch):
 
     def fake_urlopen(req, timeout=20):
         seen_urls.append(req.full_url)
-        if req.full_url == API_DATA_URL:
+        if req.full_url == API_URL:
             raise urllib.error.HTTPError(req.full_url, 403, "rate limit", {}, io.BytesIO(b""))
         return FakeResp(json.dumps({"ok": True}).encode("utf-8"))
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
-    data = fetch_schedule_json()
+    data = fetch_source_json(REPO, "main", "data/kyiv-region.json")
     assert data == {"ok": True}
-    assert seen_urls == [API_DATA_URL, DEFAULT_DATA_URL]
+    assert seen_urls == [API_URL, RAW_URL]
 
 
 @pytest.mark.parametrize(
@@ -215,14 +215,14 @@ def test_fetch_falls_back_on_timeouts_and_garbage(monkeypatch, api_failure):
             return False
 
     def fake_urlopen(req, timeout=20):
-        if req.full_url == API_DATA_URL:
+        if req.full_url == API_URL:
             if isinstance(api_failure, Exception):
                 raise api_failure
             return FakeResp(api_failure)
         return FakeResp(b'{"fact": {}}')
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
-    assert fetch_schedule_json() == {"fact": {}}
+    assert fetch_source_json(REPO, "main", "data/kyiv-region.json") == {"fact": {}}
 
 
 def test_missing_today_is_not_ready_and_bad_keys_are_skipped():
@@ -298,3 +298,107 @@ def test_parse_snapshot_exposes_filtered_banner():
     snap = parse_snapshot(payload, queue="GPV5.1", now=now)
     assert "Білоцерків" not in snap.attention_text
     assert snap.attention_text.endswith(_BUCHA_LINE)
+
+
+NOW = dt.datetime(2026, 12, 21, 21, 30, tzinfo=KYIV)
+
+
+def _feed(update: str, off_hour: str, *, day: dt.date = NOW.date(), last_updated: str = "2026-12-21T19:25:00Z"):
+    ts = str(int(dt.datetime(day.year, day.month, day.day, tzinfo=KYIV).timestamp()))
+    return {
+        "lastUpdated": last_updated,
+        "fact": {"update": update, "data": {ts: {"GPV5.1": _sample_hours({off_hour: "no"})}}},
+    }
+
+
+def _use(monkeypatch, *feeds, page=None):
+    by_repo = {source[1]: feed for source, feed in zip(SOURCES, feeds, strict=True)}
+
+    def fake(repo, branch, path, timeout=20):
+        feed = by_repo[repo]
+        if isinstance(feed, Exception):
+            raise feed
+        return feed
+
+    def no_network(url):
+        raise OSError("telegram down")
+
+    monkeypatch.setattr("dtek_bot.schedule.fetch_source_json", fake)
+    monkeypatch.setattr("dtek_bot.telegram_source._get", page or no_network)
+    return fetch_snapshot("GPV5.1", NOW)
+
+
+def test_newest_dtek_edit_wins_whichever_source_has_it(monkeypatch):
+    old, new = _feed("21.12.2026 19:22", "3"), _feed("21.12.2026 20:58", "7", last_updated="2026-12-21T19:28:00Z")
+    snap = _use(monkeypatch, old, new, old)
+    assert snap.today.outages[0][:2] == ("06:00", "07:00")
+    # equal edits: the first source in the list; "last looked" is the latest of all
+    snap = _use(monkeypatch, _feed("21.12.2026 20:58", "3"), new, old)
+    assert snap.today.outages[0][:2] == ("02:00", "03:00")
+    assert snap.last_updated == "2026-12-21T19:28:00Z"
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [OSError("404"), {"fact": None}, _feed("21.12.2026 23:59", "3"), _feed("garbage", "3"),
+     _feed("21.12.2026 20:00", "3", day=dt.date(2026, 12, 20))],
+)
+def test_one_broken_source_never_matters(monkeypatch, broken):
+    good = _feed("21.12.2026 20:58", "7")
+    for feeds in ((broken, good, good), (good, broken, good), (broken, broken, good)):
+        assert _use(monkeypatch, *feeds).today.outages[0][:2] == ("06:00", "07:00")
+
+
+def test_all_sources_failing(monkeypatch):
+    with pytest.raises(ScheduleError, match="osinniy: 404"):
+        _use(monkeypatch, OSError("500"), OSError("404"), {"fact": None})
+    yesterday = _feed("20.12.2026 20:58", "7", day=dt.date(2026, 12, 20))
+    with pytest.raises(ScheduleNotReady):
+        _use(monkeypatch, OSError("500"), yesterday, yesterday)
+
+
+POST = (
+    "🗓️Графік відключень для 5.1 черги на 21.12.2026\n🕒 08:00 - 10:30 (~2.5 год)\n🕒 22:30 - 23:59 (~1.5 год)\n"
+    "🗓️Графік відключень для 5.1 черги на 22.12.2026\n🕒 14:00 - 21:00 (~7 год)"
+)
+
+
+def _page(*posts):
+    return "".join(
+        f'<div class="tgme_widget_message_wrap"><div data-post="grafik_kyivregion/{n}">'
+        f'<div class="tgme_widget_message_text js" dir="auto">{text.replace(chr(10), "<br/>")}</div>'
+        f'<time datetime="{time}" class="time">x</time></div></div>'
+        for n, time, text in posts
+    )
+
+
+def test_telegram_takes_over_only_when_feeds_are_silent(monkeypatch):
+    other = POST.replace("5.1", "6.2")
+    pages = {
+        "https://t.me/s/grafik_kyivregion": _page((40, "2026-12-21T19:07:09+00:00", other)),
+        "https://t.me/s/grafik_kyivregion?before=40": _page((38, "2026-12-21T19:07:00+00:00", POST)),
+    }
+    dead = [OSError("404")] * 3
+    snap = _use(monkeypatch, *dead, page=pages.__getitem__)
+    assert snap.today.outages == (("08:00", "10:30", "off"), ("22:30", "24:00", "off"))
+    assert snap.tomorrow.outages == (("14:00", "21:00", "off"),)
+    assert snap.update_text == "21.12.2026 21:07"
+    # feeds that looked recently are trusted; frozen ones lose to a later post
+    fresh, frozen = _feed("21.12.2026 20:58", "7"), _feed("21.12.2026 09:05", "7", last_updated="2026-12-21T07:10:00Z")
+    assert _use(monkeypatch, fresh, frozen, frozen, page=pages.__getitem__).today.outages[0][0] == "06:00"
+    assert _use(monkeypatch, frozen, frozen, frozen, page=pages.__getitem__).today.outages[0][0] == "08:00"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "🗓️Графік відключень для 5.1 черги на 21.12.2026",  # no intervals: not the same as "no outages"
+        POST + "\nГрафіки скасовано",
+        POST.replace("10:30", "07:30"),
+        POST.replace("10:30", "10:45"),
+    ],
+)
+def test_unfamiliar_telegram_posts_are_rejected(monkeypatch, text):
+    page = _page((38, "2026-12-21T19:07:00+00:00", text))
+    with pytest.raises(ScheduleError, match="Telegram"):
+        _use(monkeypatch, *[OSError("404")] * 3, page=lambda url: page)
