@@ -47,7 +47,7 @@ class Bot:
     def __init__(self, tmp_path: Path):
         self.path, self.texts, self.captions, self.found, self.fail = tmp_path, [], [], [], set()
 
-    def run(self, hours: float, *, off: str = "9"):
+    def run(self, hours: float, *, off: str = "9", feed_ok: bool = True):
         now = T0 + dt.timedelta(hours=hours)
         slots = {str(h): "no" if str(h) == off else "yes" for h in range(1, 25)}
         midnight = now.replace(hour=0, minute=0)
@@ -59,11 +59,20 @@ class Bot:
                 raise RuntimeError("502")
             self.texts.append((chat, message))
 
+        def card(token, chat, photo, caption, silent=False):
+            if Path(photo).name != "emergency.png":
+                self.captions.append(caption)
+                return
+            assert Path(photo).exists()
+            self.pictures += 1
+            text(token, chat, caption)
+
         self.texts.clear()
+        self.pictures = 0
         return run_once(
             state_file=self.path / "s.json", image_path=self.path / "c.png", queue="GPV5.1", token="tok",
-            chat_ids_raw="1,2,3", fetcher=lambda: feed, now=now, alerter=text, announcer=lambda: self.found,
-            sender=lambda tok, chat, photo, caption, silent=False: self.captions.append(caption),
+            chat_ids_raw="1,2,3", fetcher=lambda: feed if feed_ok else {}, now=now, alerter=text, announcer=lambda: self.found,
+            sender=card,
         )
 
     def post(self, number: int, hours: float, kind: str = "start"):
@@ -77,6 +86,7 @@ def test_start_reminder_and_end(tmp_path: Path):
     bot.post(10, 0.1)
     bot.run(0.2)
     assert [chat for chat, _ in bot.texts] == ["1", "2", "3"] and "Графік зараз не діє" in bot.texts[0][1]
+    assert bot.pictures == 3
     bot.run(0.3)
     assert bot.texts == []
     bot.run(1, off="12")  # a schedule edit meanwhile: the card says it may not apply
@@ -120,3 +130,10 @@ def test_unreadable_channel_never_blocks_the_schedule(tmp_path: Path):
     assert bot.run(0).sent == ["recipient #1", "recipient #2", "recipient #3"]
     bot.run(1)
     assert [chat for chat, _ in bot.texts] == ["1"] and "канал ДТЕК" in bot.texts[0][1]  # the owner only
+
+
+def test_without_a_schedule_the_announcement_is_plain_text(tmp_path: Path):
+    bot = Bot(tmp_path)
+    bot.post(1, 0)
+    bot.run(0.1, feed_ok=False)
+    assert len(bot.texts) == 3 and bot.pictures == 0

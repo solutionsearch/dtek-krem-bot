@@ -18,6 +18,9 @@ _CANVAS, _WHITE, _BORDER = "#F7F8FA", "#FFFFFF", "#D8DCE3"
 _INK, _MUTED, _RED, _GREEN = "#111827", "#5B6472", "#B42318", "#15803D"
 _NOTE_BG, _NOTE_BORDER, _NOTE_INK = "#FEF5CF", "#E5A91A", "#7A3E0A"
 _BAR = {"on": "#FFD84D", "off": "#374151", "maybe": "#A9B0BB"}
+# Today's plan while emergency outages make it void: still legible, clearly not "how it is now".
+_FAINT = "#A3A9B3"
+_BAR_FAINT = {"on": "#EEF0F3", "off": "#C3C8D0", "maybe": "#DADDE2"}
 
 # Phones show the card about 390 px wide, i.e. at roughly a third of this size: text below
 # ~32 px here would be unreadable there.
@@ -100,10 +103,11 @@ def _draw_note(draw: ImageDraw.ImageDraw, x: int, y: int, width: int, lines: Seq
     return y + height
 
 
-def _draw_bar(draw: ImageDraw.ImageDraw, day: DaySchedule, y: int) -> int:
+def _draw_bar(draw: ImageDraw.ImageDraw, day: DaySchedule, y: int, void: bool) -> int:
     slot_w = _INNER / 48
+    colours = _BAR_FAINT if void else _BAR
     for i, state in enumerate(day.slots):
-        draw.rectangle((_LEFT + i * slot_w, y, _LEFT + (i + 1) * slot_w, y + 46), fill=_BAR[state])
+        draw.rectangle((_LEFT + i * slot_w, y, _LEFT + (i + 1) * slot_w, y + 46), fill=colours[state])
     font = _load_font(34, 600)
     for hour in range(0, 25, 4):
         label = str(hour)
@@ -113,9 +117,9 @@ def _draw_bar(draw: ImageDraw.ImageDraw, day: DaySchedule, y: int) -> int:
     return y + 100
 
 
-def _draw_outages(draw: ImageDraw.ImageDraw, day: DaySchedule, y: int) -> int:
+def _draw_outages(draw: ImageDraw.ImageDraw, day: DaySchedule, y: int, void: bool) -> int:
     if not day.outages:
-        draw.text((_LEFT, y), "Без відключень", font=_load_font(64, 700), fill=_GREEN)
+        draw.text((_LEFT, y), "Без відключень", font=_load_font(64, 700), fill=_FAINT if void else _GREEN)
         return y + 92
     # Up to three outages: one big line each. More: two columns, so the card stays short.
     two_columns = len(day.outages) > 3
@@ -126,7 +130,7 @@ def _draw_outages(draw: ImageDraw.ImageDraw, day: DaySchedule, y: int) -> int:
         text = f"{start} – {end}"
         x, row_y = _LEFT + col * (_INNER // 2), y + row * step
         font = _load_font(size, 700)
-        draw.text((x, row_y), text, font=font, fill=_RED if kind == "off" else _MUTED)
+        draw.text((x, row_y), text, font=font, fill=_FAINT if void else _RED if kind == "off" else _MUTED)
         if kind == "maybe":
             # In two columns there is no room for the word; the grey colour and summary say it.
             suffix = "?" if two_columns else "можливо"
@@ -136,7 +140,7 @@ def _draw_outages(draw: ImageDraw.ImageDraw, day: DaySchedule, y: int) -> int:
 
 
 def _draw_day(draw: ImageDraw.ImageDraw, label: str, date: dt.date, day: DaySchedule | None,
-              change: str, y: int) -> int:
+              change: str, y: int, void: bool = False) -> int:
     """Draw one day's contents starting at the top edge of its box; returns the box bottom."""
     draw.text((_LEFT, y + 24), label, font=_load_font(58, 700), fill=_INK)
     date_text, date_font = _format_day_name(date), _load_font(42, 500)
@@ -147,13 +151,15 @@ def _draw_day(draw: ImageDraw.ImageDraw, label: str, date: dt.date, day: DaySche
         draw.text((_LEFT, y), "Графік ще не опубліковано", font=_load_font(42, 500), fill=_MUTED)
         return y + 80
     if summary := _summary(day):
+        if void:
+            summary = f"за планом {summary}"
         draw.text((_LEFT, y), summary, font=_load_font(38, 500), fill=_MUTED)
         y += 60
     if change:
         lines = _wrap_text(draw, f"Зміни: {change}", _load_font(33, 500), _INNER - 40)
         y = _draw_note(draw, _LEFT, y, _INNER, lines) + 16
-    y = _draw_outages(draw, day, y)
-    return _draw_bar(draw, day, y) + 18
+    y = _draw_outages(draw, day, y, void)
+    return _draw_bar(draw, day, y, void) + 18
 
 
 def _layout(
@@ -171,7 +177,8 @@ def _layout(
         y += height + 20
     tomorrow = snapshot.today.date + dt.timedelta(days=1)
     for label, date, day in (("Сьогодні", snapshot.today.date, snapshot.today), ("Завтра", tomorrow, snapshot.tomorrow)):
-        bottom = _draw_day(draw, label, date, day, changes.get(date, ""), y)
+        bottom = _draw_day(draw, label, date, day, changes.get(date, ""), y,
+                           void=bool(notice) and date == snapshot.today.date)
         boxes.append((y, bottom))
         y = bottom + 20
     if snapshot.attention_text:

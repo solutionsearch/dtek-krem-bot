@@ -235,7 +235,15 @@ def run_once(
         except Exception as exc:  # noqa: BLE001 - the schedule must still go out
             _warn(f"DTEK channel unusable: {type(exc).__name__}: {exc}")
             problem = problem or f"не читається канал ДТЕК з екстреними відключеннями ({type(exc).__name__})"
-        urgent = _send_urgent(urgent, token=token, chat_ids=chat_ids, send=alerter or send_message, now=now)
+        card = None
+        if urgent.get("pending") and snapshot is not None:
+            card = render_schedule_card(
+                snapshot, image_path.with_name("emergency.png"), notice=emergency.card_notice(urgent, now)
+            )
+        urgent = _send_urgent(
+            urgent, token=token, chat_ids=chat_ids, now=now, card=card,
+            send_text=alerter or send_message, send_card=sender or send_photo,
+        )
     if snapshot is None:
         result = RunResult(problem=fatal, note=f"{problem}; waiting for upstream")
     else:
@@ -262,9 +270,13 @@ def run_once(
 
 
 def _send_urgent(
-    record: dict[str, Any], *, token: str, chat_ids: list[str], send: Alerter, now: dt.datetime
+    record: dict[str, Any], *, token: str, chat_ids: list[str], now: dt.datetime,
+    card: Path | None, send_text: Alerter, send_card: Sender,
 ) -> dict[str, Any]:
-    """Text everybody still waiting for the latest emergency message; failures wait for the next run."""
+    """Tell everybody still waiting about the latest emergency; failures wait for the next run.
+
+    The message is the card with the announcement as its caption, or plain text without a schedule.
+    """
     pending = record.get("pending")
     if not pending:
         return record
@@ -274,7 +286,10 @@ def _send_urgent(
         if key not in pending:
             continue
         try:
-            send(token, chat_id, record["text"], silent=_is_night(now))
+            if card is not None:
+                send_card(token, chat_id, card, record["text"][:1024], silent=_is_night(now))
+            else:
+                send_text(token, chat_id, record["text"], silent=_is_night(now))
             print(f"Sent emergency message to recipient #{position}")
         except Exception as exc:  # noqa: BLE001 - one bad chat must not block the others
             _warn(f"Emergency message to recipient #{position} failed: "
