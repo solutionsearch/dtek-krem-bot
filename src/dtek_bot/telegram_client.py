@@ -65,10 +65,12 @@ def _format_day_caption(label: str, day: DaySchedule | None) -> str:
     return f"{label} ({day.date:%d.%m}): {summary}"
 
 
-def build_caption(snapshot: OutageSnapshot, changes: Mapping[dt.date, str] | None = None) -> str:
+def build_caption(
+    snapshot: OutageSnapshot, changes: Mapping[dt.date, str] | None = None, notice: str = ""
+) -> str:
     """Build a concise Ukrainian photo caption: what changed first, then Today and Tomorrow."""
     changes = changes or {}
-    lines = []
+    lines = [f"⚠️ {notice}"] if notice else []
     for label, day in (("Сьогодні", snapshot.today), ("Завтра", snapshot.tomorrow)):
         if day is not None and changes.get(day.date):
             lines.append(f"⚡ {label}: {changes[day.date]}")

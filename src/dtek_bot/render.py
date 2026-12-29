@@ -156,9 +156,19 @@ def _draw_day(draw: ImageDraw.ImageDraw, label: str, date: dt.date, day: DaySche
     return _draw_bar(draw, day, y) + 18
 
 
-def _layout(draw: ImageDraw.ImageDraw, snapshot: OutageSnapshot, changes: Mapping[dt.date, str]) -> tuple[list[tuple[int, int]], int]:
+def _layout(
+    draw: ImageDraw.ImageDraw, snapshot: OutageSnapshot, changes: Mapping[dt.date, str], notice: str
+) -> tuple[list[tuple[int, int]], int]:
     boxes = []
     y = _MARGIN
+    if notice:
+        font = _load_font(42, 700)
+        lines = _wrap_text(draw, notice, font, _INNER)
+        height = 36 + 54 * len(lines)
+        draw.rounded_rectangle((_MARGIN, y, _WIDTH - _MARGIN, y + height), radius=28, fill=_RED)
+        for i, line in enumerate(lines):
+            draw.text((_LEFT, y + 16 + 54 * i), line, font=font, fill=_WHITE)
+        y += height + 20
     tomorrow = snapshot.today.date + dt.timedelta(days=1)
     for label, date, day in (("Сьогодні", snapshot.today.date, snapshot.today), ("Завтра", tomorrow, snapshot.tomorrow)):
         bottom = _draw_day(draw, label, date, day, changes.get(date, ""), y)
@@ -177,6 +187,7 @@ def render_schedule_card(
     snapshot: OutageSnapshot,
     output_path: Path,
     changes: Mapping[dt.date, str] | None = None,
+    notice: str = "",
 ) -> Path:
     """Render the phone-first Today+Tomorrow card.
 
@@ -184,12 +195,12 @@ def render_schedule_card(
     """
     changes = changes or {}
     # First pass on a scratch image measures; the second draws on a canvas of the right height.
-    boxes, height = _layout(ImageDraw.Draw(Image.new("RGB", (_WIDTH, 10))), snapshot, changes)
+    boxes, height = _layout(ImageDraw.Draw(Image.new("RGB", (_WIDTH, 10))), snapshot, changes, notice)
     img = Image.new("RGB", (_WIDTH, height), _CANVAS)
     draw = ImageDraw.Draw(img)
     for top, bottom in boxes:
         draw.rounded_rectangle((_MARGIN, top, _WIDTH - _MARGIN, bottom), radius=28, fill=_WHITE, outline=_BORDER, width=3)
-    _layout(draw, snapshot, changes)
+    _layout(draw, snapshot, changes, notice)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(output_path, format="PNG")

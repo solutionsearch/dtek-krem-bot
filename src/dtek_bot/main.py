@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from dtek_bot.render import render_schedule_card
+from dtek_bot import emergency
 from dtek_bot.schedule import (
     KYIV_TZ,
     OutageSnapshot,
@@ -188,6 +189,7 @@ def run_once(
     fetcher: Callable[[], dict[str, Any]] | None = None,
     sender: Sender | None = None,
     alerter: Alerter | None = None,
+    announcer: Callable[[], list[emergency.Announcement]] | None = None,
     now: dt.datetime | None = None,
 ) -> RunResult:
     """Fetch the schedule, send the card to whoever lacks the latest news, watch the bot's health.
@@ -223,12 +225,24 @@ def run_once(
 
     state = _load_state(state_file)
     old_health = state.pop("health", None) or {}
+    old_urgent = state.pop("emergency", None) or {}
+    urgent = old_urgent
+    if announcer is not None and token:
+        try:
+            urgent, text = emergency.update(old_urgent, announcer(), now)
+            if text:
+                urgent = {**urgent, "text": text, "pending": [_recipient_key(token, c) for c in chat_ids]}
+        except Exception as exc:  # noqa: BLE001 - the schedule must still go out
+            _warn(f"DTEK channel unusable: {type(exc).__name__}: {exc}")
+            problem = problem or f"не читається канал ДТЕК з екстреними відключеннями ({type(exc).__name__})"
+        urgent = _send_urgent(urgent, token=token, chat_ids=chat_ids, send=alerter or send_message, now=now)
     if snapshot is None:
         result = RunResult(problem=fatal, note=f"{problem}; waiting for upstream")
     else:
         state, result = _deliver(
             snapshot, state, image_path=image_path, token=token, chat_ids=chat_ids,
             force_send=force_send, send_fn=sender or send_photo, now=now,
+            notice=emergency.card_notice(urgent, now),
         )
 
     health, alert = _track_health(old_health, problem, now)
@@ -239,11 +253,35 @@ def run_once(
         except Exception as exc:  # noqa: BLE001 - try again next run
             _warn("Owner alert failed: " + str(exc).replace(owner, "[redacted]").replace(token, "[redacted]"))
             health = old_health
-    if health != old_health:
+    if health != old_health or urgent != old_urgent:
         result.state_changed = True
     if result.state_changed:
-        _save_state(state_file, {**state, "health": health} if health else state)
+        extra = {key: value for key, value in (("health", health), ("emergency", urgent)) if value}
+        _save_state(state_file, {**state, **extra})
     return result
+
+
+def _send_urgent(
+    record: dict[str, Any], *, token: str, chat_ids: list[str], send: Alerter, now: dt.datetime
+) -> dict[str, Any]:
+    """Text everybody still waiting for the latest emergency message; failures wait for the next run."""
+    pending = record.get("pending")
+    if not pending:
+        return record
+    left = []
+    for position, chat_id in enumerate(chat_ids, start=1):
+        key = _recipient_key(token, chat_id)
+        if key not in pending:
+            continue
+        try:
+            send(token, chat_id, record["text"], silent=_is_night(now))
+            print(f"Sent emergency message to recipient #{position}")
+        except Exception as exc:  # noqa: BLE001 - one bad chat must not block the others
+            _warn(f"Emergency message to recipient #{position} failed: "
+                  + str(exc).replace(chat_id, "[redacted]").replace(token, "[redacted]"))
+            if not (isinstance(exc, TelegramError) and exc.permanent):
+                left.append(key)
+    return {**record, "pending": left}
 
 
 def _deliver(
@@ -256,6 +294,7 @@ def _deliver(
     force_send: bool,
     send_fn: Sender,
     now: dt.datetime,
+    notice: str = "",
 ) -> tuple[dict[str, Any], RunResult]:
     """Decide who needs a card, send it, and return the state to save if it changed."""
     state, state_changed = _upgrade_state(raw_state, snapshot)
@@ -307,8 +346,8 @@ def _deliver(
         # A late recipient gets the same explanation the others already received.
         changes = {dt.date.fromisoformat(day): text for day, text in state.get("changes", {}).items()}
 
-    render_schedule_card(snapshot, image_path, changes)
-    caption = build_caption(snapshot, changes)
+    render_schedule_card(snapshot, image_path, changes, notice)
+    caption = build_caption(snapshot, changes, notice)
     silent = _is_night(now)
     result = RunResult(rendered=True, state_changed=True)
     retry: list[str] = []
@@ -367,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
         token=os.environ.get("TG_BOT_TOKEN", ""),
         chat_ids_raw=os.environ.get("TG_CHAT_ID", ""),
         owner_chat_id=os.environ.get("TG_OWNER_CHAT_ID", ""),
+        announcer=emergency.fetch_announcements,
         force_send=args.force_send,
         dry_run=args.dry_run,
     )

@@ -70,6 +70,14 @@ def _get(url: str) -> str:
         return resp.read().decode("utf-8")
 
 
+def fetch_posts(channel: str) -> list[tuple[int, dt.datetime, str]]:
+    """(number, time, text) of a public channel's latest ~20 posts."""
+    posts = _posts(_get(f"https://t.me/s/{channel}"))
+    if not posts:
+        raise ScheduleError(f"Telegram: no posts found in {channel}")
+    return posts
+
+
 def fetch_telegram_snapshot(queue: str, now: dt.datetime) -> OutageSnapshot:
     """Snapshot from the newest post about `queue` ('GPV5.1')."""
     short = queue.removeprefix("GPV")
