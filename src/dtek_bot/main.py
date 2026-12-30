@@ -227,6 +227,7 @@ def run_once(
     old_health = state.pop("health", None) or {}
     old_urgent = state.pop("emergency", None) or {}
     urgent = old_urgent
+    banner = snapshot.attention_text if snapshot else ""
     if announcer is not None and token:
         try:
             urgent, text = emergency.update(old_urgent, announcer(), now)
@@ -238,7 +239,7 @@ def run_once(
         card = None
         if urgent.get("pending") and snapshot is not None:
             card = render_schedule_card(
-                snapshot, image_path.with_name("emergency.png"), notice=emergency.card_notice(urgent, now)
+                snapshot, image_path.with_name("emergency.png"), notice=emergency.card_notice(urgent, now, banner)
             )
         urgent = _send_urgent(
             urgent, token=token, chat_ids=chat_ids, now=now, card=card,
@@ -250,7 +251,7 @@ def run_once(
         state, result = _deliver(
             snapshot, state, image_path=image_path, token=token, chat_ids=chat_ids,
             force_send=force_send, send_fn=sender or send_photo, now=now,
-            notice=emergency.card_notice(urgent, now),
+            notice=emergency.card_notice(urgent, now, banner),
         )
 
     health, alert = _track_health(old_health, problem, now)

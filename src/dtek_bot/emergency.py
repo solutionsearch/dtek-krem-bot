@@ -1,6 +1,7 @@
 """Emergency ("екстрені") outages, announced by DTEK in its official Telegram channel.
 
-While they last the hourly schedule is void, yet DTEK's site often keeps showing it. The
+While they last the hourly schedule is void, yet DTEK's site often keeps showing it. The site's
+own banner sometimes says so and sometimes does not, so either place is enough for the card. The
 announcements are free text, but follow a few stable headline patterns; see the tests, which
 hold real posts.
 """
@@ -20,12 +21,15 @@ CHANNEL = "dtek_ua"
 ACTIVE_FOR = dt.timedelta(hours=30)
 # DTEK repeats "still in force" several times a day; remind the family about twice a day at most.
 REMIND_AFTER = dt.timedelta(hours=12)
+# After the channel announces the end, a banner still hanging on the site is ignored for this long.
+SITE_LAG = dt.timedelta(hours=6)
 
 _EMERGENCY = r"(?:екстрен|аварійн)\w*\s+відключен\w*"
 _VERB = r"(?:діють|діяти|тривають|застосован\w*|застосовуються|запроваджен\w*|введен\w*|фіксуються)"
 _HEAD_RE = re.compile(_EMERGENCY, re.IGNORECASE)
 _BODY_RE = re.compile(rf"{_VERB}\s+(?:також\s+)?{_EMERGENCY}|{_EMERGENCY}\s+{_VERB}", re.IGNORECASE)
 _END_RE = re.compile(r"скасован|поверта\w+\s+до\s+графік", re.IGNORECASE)
+_GENERAL_RE = re.compile(r"під час|у разі|в разі|якщо|можлив|нагад", re.IGNORECASE)  # rules, not news
 _OBLAST_RE = re.compile(r"київщин|київськ\w+\s+област", re.IGNORECASE)
 _HOME_RE = re.compile(r"\bбучан", re.IGNORECASE)
 _DISTRICT_RE = re.compile(r"\b\w+ськ\w*(?:\s*,\s*\w+ськ\w*|\s+(?:та|і|й)\s+\w+ськ\w*)*\s+район", re.IGNORECASE)
@@ -108,9 +112,20 @@ def is_active(record: dict[str, Any], now: dt.datetime) -> bool:
     return bool(record.get("active")) and now - dt.datetime.fromisoformat(record["seen"]) < ACTIVE_FOR
 
 
-def card_notice(record: dict[str, Any], now: dt.datetime) -> str:
+def on_site(banner: str) -> bool:
+    """Whether the site's banner (already limited to our area) says emergency outages are in force."""
+    return any(
+        _HEAD_RE.search(line) and not _END_RE.search(line) and not _GENERAL_RE.search(line)
+        for line in banner.splitlines()
+    )
+
+
+def card_notice(record: dict[str, Any], now: dt.datetime, banner: str = "") -> str:
     """One line for the card and its caption while emergency outages are in force."""
     if not is_active(record, now):
+        just_ended = record.get("active") is False and now - dt.datetime.fromisoformat(record["seen"]) < SITE_LAG
+        if on_site(banner) and not just_ended:
+            return "Екстрені відключення: графік не діє"
         return ""
     seen = dt.datetime.fromisoformat(record["seen"])
     return f"Екстрені відключення: графік може не діяти (ДТЕК, {_stamp(seen)})"

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from dtek_bot.emergency import Announcement, classify
+from dtek_bot.emergency import Announcement, classify, on_site
 from dtek_bot.main import run_once
 from dtek_bot.schedule import KYIV_TZ
 
@@ -47,11 +47,11 @@ class Bot:
     def __init__(self, tmp_path: Path):
         self.path, self.texts, self.captions, self.found, self.fail = tmp_path, [], [], [], set()
 
-    def run(self, hours: float, *, off: str = "9", feed_ok: bool = True):
+    def run(self, hours: float, *, off: str = "9", feed_ok: bool = True, banner: str = ""):
         now = T0 + dt.timedelta(hours=hours)
         slots = {str(h): "no" if str(h) == off else "yes" for h in range(1, 25)}
         midnight = now.replace(hour=0, minute=0)
-        feed = {"lastUpdated": now.isoformat(), "fact": {"update": f"{now:%d.%m.%Y %H:%M}",
+        feed = {"lastUpdated": now.isoformat(), "meta": {}, "attention": {"text": banner}, "fact": {"update": f"{now:%d.%m.%Y %H:%M}",
                 "data": {str(int(midnight.timestamp())): {"GPV5.1": slots}}}}
 
         def text(token, chat, message, silent=False):
@@ -137,3 +137,42 @@ def test_without_a_schedule_the_announcement_is_plain_text(tmp_path: Path):
     bot.post(1, 0)
     bot.run(0.1, feed_ok=False)
     assert len(bot.texts) == 3 and bot.pictures == 0
+
+
+SITE = "Екстрені відключення. Плановий графік не діє."  # the banner of 30.12.2026
+
+
+@pytest.mark.parametrize(
+    ("banner", "expected"),
+    [
+        (SITE, True),
+        ("Ми проводимо технічні роботи.\n" + SITE, True),
+        ("Екстрені відключення скасовано, повертаємось до графіків.", False),
+        ("Під час екстрених відключень графіки не діють.", False),
+        ("Діють графіки погодинних відключень.", False),
+        ("", False),
+    ],
+)
+def test_site_banner(banner, expected):
+    assert on_site(banner) is expected
+
+
+def test_site_banner_keeps_the_mark_after_the_channel_goes_quiet(tmp_path: Path):
+    bot = Bot(tmp_path)
+    bot.post(1, 0)
+    bot.run(0.1, banner=SITE)
+    bot.run(31, off="12", banner=SITE)
+    assert bot.captions[-1].startswith("⚠️ Екстрені відключення: графік не діє")
+    bot.run(32, off="15")
+    assert "⚠️" not in bot.captions[-1]
+
+
+def test_announced_end_beats_a_lingering_site_banner(tmp_path: Path):
+    bot = Bot(tmp_path)
+    bot.post(1, 0)
+    bot.run(0.1, banner=SITE)
+    bot.post(2, 2, "end")
+    bot.run(2.1, off="12", banner=SITE)
+    assert "⚠️" not in bot.captions[-1]
+    bot.run(9, off="15", banner=SITE)
+    assert bot.captions[-1].startswith("⚠️")
